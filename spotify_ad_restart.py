@@ -13,6 +13,7 @@ import sys
 import time
 from pathlib import Path
 
+import psutil
 from pywinauto import Desktop
 
 
@@ -40,12 +41,15 @@ UPSELL_PATTERNS = (
 def spotify_windows():
     """Return visible top-level windows belonging to Spotify."""
     try:
-        return [
-            window
-            for window in Desktop(backend="uia").windows()
-            if "spotify" in (window.element_info.process_id and window.window_text() or "").lower()
-            or "spotify" in (window.element_info.name or "").lower()
-        ]
+        matches = []
+        for window in Desktop(backend="uia").windows():
+            try:
+                process = psutil.Process(window.element_info.process_id)
+                if process.name().casefold() == "spotify.exe":
+                    matches.append(window)
+            except (psutil.Error, OSError):
+                continue
+        return matches
     except Exception as exc:
         logging.debug("UI Automation window scan failed: %s", exc)
         return []
@@ -70,17 +74,6 @@ def ad_reason(text: str) -> str | None:
         if pattern.search(text):
             return "Premium offer"
     return None
-
-
-def spotify_processes():
-    # `tasklist` avoids an extra process-management dependency on Windows.
-    result = subprocess.run(
-        ["tasklist", "/FI", "IMAGENAME eq Spotify.exe", "/FO", "CSV", "/NH"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return "Spotify.exe" in result.stdout
 
 
 def find_spotify_executable() -> Path | None:
