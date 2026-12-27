@@ -22,19 +22,36 @@ internal sealed class SpotifySkipContext : ApplicationContext
     private int regularAdCount;
     private int premiumOfferCount;
     private string counterFile;
+    private bool detectionIsBrowser;
+    private IntPtr detectionWindow;
 
     private static readonly Regex[] AdPatterns = new Regex[] {
         new Regex(@"\badvertisement\b", RegexOptions.IgnoreCase),
         new Regex(@"\bsponsored\b", RegexOptions.IgnoreCase),
-        new Regex(@"\bskip ad\b", RegexOptions.IgnoreCase)
+        new Regex(@"\bskip ad\b", RegexOptions.IgnoreCase),
+        new Regex(@"\bad\b", RegexOptions.IgnoreCase),
+        new Regex(@"реклам", RegexOptions.IgnoreCase),
+        new Regex(@"спонсор", RegexOptions.IgnoreCase)
     };
     private static readonly Regex[] OfferPatterns = new Regex[] {
         new Regex(@"\btry spotify premium\b", RegexOptions.IgnoreCase),
+        new Regex(@"\bget premium\b", RegexOptions.IgnoreCase),
+        new Regex(@"\btry premium\b", RegexOptions.IgnoreCase),
         new Regex(@"\bget spotify premium\b", RegexOptions.IgnoreCase),
         new Regex(@"\bupgrade to premium\b", RegexOptions.IgnoreCase),
         new Regex(@"\btry premium free\b", RegexOptions.IgnoreCase),
-        new Regex(@"\bgo premium\b", RegexOptions.IgnoreCase)
+        new Regex(@"\bgo premium\b", RegexOptions.IgnoreCase),
+        new Regex(@"(перейти|купить|попробовать|получить|оформить)[\s\S]{0,35}(spotify\s+)?(premium|премиум)", RegexOptions.IgnoreCase),
+        new Regex(@"(premium|премиум)[\s\S]{0,80}(без рекламы|убрать рекламу|без объявлений)", RegexOptions.IgnoreCase),
+        new Regex(@"(без рекламы|убрать рекламу|без объявлений)[\s\S]{0,80}(premium|премиум)", RegexOptions.IgnoreCase)
     };
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
 
     public SpotifySkipContext()
     {
@@ -152,20 +169,33 @@ internal sealed class SpotifySkipContext : ApplicationContext
 
     private string FindAdText()
     {
+        detectionIsBrowser = false;
+        detectionWindow = IntPtr.Zero;
         AutomationElement root = AutomationElement.RootElement;
         AutomationElementCollection windows = root.FindAll(TreeScope.Children, Condition.TrueCondition);
         for (int i = 0; i < windows.Count; i++)
         {
             AutomationElement window = windows[i];
             int pid;
-            try { pid = window.Current.ProcessId; }
+            string windowName;
+            try
+            {
+                pid = window.Current.ProcessId;
+                windowName = window.Current.Name ?? "";
+            }
             catch { continue; }
+            string processName;
             try
             {
                 using (Process process = Process.GetProcessById(pid))
-                    if (!String.Equals(process.ProcessName, "Spotify", StringComparison.OrdinalIgnoreCase)) continue;
+                    processName = process.ProcessName;
             }
             catch { continue; }
+
+            bool isSpotifyProcess = String.Equals(processName, "Spotify", StringComparison.OrdinalIgnoreCase);
+            bool isBrowserProcess = IsBrowserProcess(processName);
+            if (!isSpotifyProcess && !isBrowserProcess) continue;
+            if (!isSpotifyProcess && windowName.IndexOf("Spotify", StringComparison.OrdinalIgnoreCase) < 0) continue;
 
             List<string> labels = new List<string>();
             try
@@ -185,10 +215,31 @@ internal sealed class SpotifySkipContext : ApplicationContext
             }
             catch (COMException) { continue; }
             string text = String.Join("\n", labels.ToArray());
-            foreach (Regex pattern in AdPatterns) if (pattern.IsMatch(text)) return "реклама";
-            foreach (Regex pattern in OfferPatterns) if (pattern.IsMatch(text)) return "предложение Premium";
+            // Check Premium offers first: their copy often also contains the word "реклама".
+            foreach (Regex pattern in OfferPatterns)
+                if (pattern.IsMatch(text)) { SetDetectionTarget(isBrowserProcess, window); return "предложение Premium"; }
+            foreach (Regex pattern in AdPatterns)
+                if (pattern.IsMatch(text)) { SetDetectionTarget(isBrowserProcess, window); return "реклама"; }
         }
         return null;
+    }
+
+    private static bool IsBrowserProcess(string processName)
+    {
+        return String.Equals(processName, "msedge", StringComparison.OrdinalIgnoreCase) ||
+               String.Equals(processName, "chrome", StringComparison.OrdinalIgnoreCase) ||
+               String.Equals(processName, "brave", StringComparison.OrdinalIgnoreCase) ||
+               String.Equals(processName, "firefox", StringComparison.OrdinalIgnoreCase) ||
+               String.Equals(processName, "opera", StringComparison.OrdinalIgnoreCase) ||
+               String.Equals(processName, "msedgewebview2", StringComparison.OrdinalIgnoreCase) ||
+               String.Equals(processName, "applicationframehost", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void SetDetectionTarget(bool browser, AutomationElement window)
+    {
+        detectionIsBrowser = browser;
+        try { detectionWindow = new IntPtr(window.Current.NativeWindowHandle); }
+        catch { detectionWindow = IntPtr.Zero; }
     }
 
     private void RestartSpotify(string reason)
@@ -196,8 +247,14 @@ internal sealed class SpotifySkipContext : ApplicationContext
         try
         {
             tray.BalloonTipTitle = "Spotify Skip";
-            tray.BalloonTipText = "Обнаружено: " + reason + ". Перезапускаю Spotify.";
+            tray.BalloonTipText = "Обнаружено: " + reason + ". Обновляю Spotify.";
             tray.ShowBalloonTip(2500);
+            if (detectionIsBrowser)
+            {
+                ReloadBrowserWindow(detectionWindow);
+                Thread.Sleep(25000);
+                return;
+            }
             foreach (Process process in Process.GetProcessesByName("Spotify"))
             {
                 try { process.Kill(); process.WaitForExit(5000); }
@@ -217,6 +274,20 @@ internal sealed class SpotifySkipContext : ApplicationContext
         {
             try { tray.BalloonTipText = "Не удалось перезапустить Spotify. Откройте его вручную."; tray.ShowBalloonTip(3000); }
             catch { }
+        }
+    }
+
+    private static void ReloadBrowserWindow(IntPtr hWnd)
+    {
+        if (hWnd == IntPtr.Zero) return;
+        IntPtr previous = GetForegroundWindow();
+        ShowWindowAsync(hWnd, 9); // SW_RESTORE
+        if (SetForegroundWindow(hWnd))
+        {
+            Thread.Sleep(250);
+            SendKeys.SendWait("{F5}");
+            Thread.Sleep(800);
+            if (previous != IntPtr.Zero && previous != hWnd) SetForegroundWindow(previous);
         }
     }
 
