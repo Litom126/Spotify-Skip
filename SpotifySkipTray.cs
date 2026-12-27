@@ -19,8 +19,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
     private int scanRunning;
     private bool adWasVisible;
     private DateTime nextRestart = DateTime.MinValue;
-    private int regularAdCount;
-    private int premiumOfferCount;
+    private long skippedCount;
     private string counterFile;
     private bool detectionIsBrowser;
     private IntPtr detectionWindow;
@@ -114,8 +113,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 {
                     adWasVisible = true;
                     nextRestart = DateTime.UtcNow.AddSeconds(60);
-                    if (reason == "реклама") regularAdCount++;
-                    else premiumOfferCount++;
+                    skippedCount++;
                     SaveCounters();
                     RefreshTooltip();
                     RestartSpotify(reason);
@@ -131,8 +129,14 @@ internal sealed class SpotifySkipContext : ApplicationContext
         try
         {
             string[] values = File.ReadAllLines(counterFile);
-            if (values.Length > 0) Int32.TryParse(values[0], out regularAdCount);
-            if (values.Length > 1) Int32.TryParse(values[1], out premiumOfferCount);
+            if (values.Length > 0) Int64.TryParse(values[0], out skippedCount);
+            // Upgrade older two-category test counters without losing their total.
+            if (values.Length > 1)
+            {
+                long oldPremiumCount = 0;
+                Int64.TryParse(values[1], out oldPremiumCount);
+                skippedCount += oldPremiumCount;
+            }
         }
         catch { }
     }
@@ -142,15 +146,14 @@ internal sealed class SpotifySkipContext : ApplicationContext
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(counterFile));
-            File.WriteAllLines(counterFile, new string[] { regularAdCount.ToString(), premiumOfferCount.ToString() });
+            File.WriteAllText(counterFile, skippedCount.ToString());
         }
         catch { }
     }
 
     private string BuildTooltip()
     {
-        long total = (long)regularAdCount + premiumOfferCount;
-        string tooltip = "Тест | скипы: " + total + " | реклама: " + regularAdCount + " | Premium: " + premiumOfferCount;
+        string tooltip = "Spotify Skip by Litom | скипов: " + skippedCount;
         if (tooltip.Length > 63) tooltip = tooltip.Substring(0, 63);
         return tooltip;
     }
@@ -252,7 +255,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
             if (detectionIsBrowser)
             {
                 ReloadBrowserWindow(detectionWindow);
-                Thread.Sleep(25000);
+                WaitForPlayback(true, detectionWindow);
                 return;
             }
             foreach (Process process in Process.GetProcessesByName("Spotify"))
@@ -268,7 +271,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
             string executable = File.Exists(local) ? local : (File.Exists(programFiles) ? programFiles : (File.Exists(x86) ? x86 : null));
             if (executable != null) Process.Start(executable);
             else Process.Start(new ProcessStartInfo("spotify:") { UseShellExecute = true });
-            Thread.Sleep(25000);
+            WaitForPlayback(false, IntPtr.Zero);
         }
         catch
         {
@@ -289,6 +292,85 @@ internal sealed class SpotifySkipContext : ApplicationContext
             Thread.Sleep(800);
             if (previous != IntPtr.Zero && previous != hWnd) SetForegroundWindow(previous);
         }
+    }
+
+    private void WaitForPlayback(bool browser, IntPtr browserWindow)
+    {
+        DateTime deadline = DateTime.UtcNow.AddSeconds(45);
+        while (DateTime.UtcNow < deadline)
+        {
+            try
+            {
+                AutomationElement window = null;
+                if (browser && browserWindow != IntPtr.Zero)
+                {
+                    try { window = AutomationElement.FromHandle(browserWindow); }
+                    catch { }
+                }
+                if (window == null) window = FindSpotifyWindow(browser);
+                if (window != null && TryResumePlayback(window)) return;
+            }
+            catch { }
+            Thread.Sleep(1000);
+        }
+        try
+        {
+            tray.BalloonTipTitle = "Spotify Skip by Litom";
+            tray.BalloonTipText = "Spotify открылся, но кнопку Play найти не удалось.";
+            tray.ShowBalloonTip(3000);
+        }
+        catch { }
+    }
+
+    private AutomationElement FindSpotifyWindow(bool browser)
+    {
+        AutomationElementCollection windows = AutomationElement.RootElement.FindAll(TreeScope.Children, Condition.TrueCondition);
+        for (int i = 0; i < windows.Count; i++)
+        {
+            AutomationElement window = windows[i];
+            try
+            {
+                int pid = window.Current.ProcessId;
+                string name;
+                using (Process process = Process.GetProcessById(pid)) name = process.ProcessName;
+                bool target = browser ? IsBrowserProcess(name) : String.Equals(name, "Spotify", StringComparison.OrdinalIgnoreCase);
+                if (!target) continue;
+                if (browser && window.Current.Name.IndexOf("Spotify", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                return window;
+            }
+            catch { }
+        }
+        return null;
+    }
+
+    private static bool TryResumePlayback(AutomationElement window)
+    {
+        AutomationElementCollection buttons = window.FindAll(
+            TreeScope.Descendants,
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+        AutomationElement playButton = null;
+        for (int i = 0; i < buttons.Count; i++)
+        {
+            try
+            {
+                string name = buttons[i].Current.Name ?? "";
+                if (!buttons[i].Current.IsEnabled || buttons[i].Current.IsOffscreen) continue;
+                if (Regex.IsMatch(name, @"^(pause|пауза)", RegexOptions.IgnoreCase)) return true;
+                if (Regex.IsMatch(name, @"^(play|воспроизвести)", RegexOptions.IgnoreCase))
+                {
+                    playButton = buttons[i];
+                    break;
+                }
+            }
+            catch { }
+        }
+        if (playButton == null) return false;
+        try
+        {
+            ((InvokePattern)playButton.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
+            return true;
+        }
+        catch { return false; }
     }
 
     protected override void ExitThreadCore()
