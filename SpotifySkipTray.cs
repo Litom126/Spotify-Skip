@@ -1,0 +1,190 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Windows.Automation;
+using System.Windows.Forms;
+
+internal sealed class SpotifySkipContext : ApplicationContext
+{
+    private readonly NotifyIcon tray;
+    private readonly ToolStripMenuItem statusItem;
+    private readonly ToolStripMenuItem pauseItem;
+    private readonly System.Windows.Forms.Timer timer;
+    private bool paused;
+    private int scanRunning;
+    private bool adWasVisible;
+    private DateTime nextRestart = DateTime.MinValue;
+
+    private static readonly Regex[] AdPatterns = new Regex[] {
+        new Regex(@"\badvertisement\b", RegexOptions.IgnoreCase),
+        new Regex(@"\bsponsored\b", RegexOptions.IgnoreCase),
+        new Regex(@"\bskip ad\b", RegexOptions.IgnoreCase)
+    };
+    private static readonly Regex[] OfferPatterns = new Regex[] {
+        new Regex(@"\btry spotify premium\b", RegexOptions.IgnoreCase),
+        new Regex(@"\bget spotify premium\b", RegexOptions.IgnoreCase),
+        new Regex(@"\bupgrade to premium\b", RegexOptions.IgnoreCase),
+        new Regex(@"\btry premium free\b", RegexOptions.IgnoreCase),
+        new Regex(@"\bgo premium\b", RegexOptions.IgnoreCase)
+    };
+
+    public SpotifySkipContext()
+    {
+        statusItem = new ToolStripMenuItem("Статус: ищу Spotify") { Enabled = false };
+        pauseItem = new ToolStripMenuItem("Приостановить") { CheckOnClick = true };
+        pauseItem.CheckedChanged += delegate {
+            paused = pauseItem.Checked;
+            pauseItem.Text = paused ? "Продолжить наблюдение" : "Приостановить";
+            statusItem.Text = paused ? "Статус: пауза" : "Статус: ищу Spotify";
+        };
+
+        ContextMenuStrip menu = new ContextMenuStrip();
+        menu.Items.Add(statusItem);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(pauseItem);
+        menu.Items.Add("Выход", null, delegate { ExitThread(); });
+
+        tray = new NotifyIcon();
+        tray.Icon = MakeIcon();
+        tray.Text = "Spotify Skip — наблюдение включено";
+        tray.ContextMenuStrip = menu;
+        tray.Visible = true;
+        tray.DoubleClick += delegate { pauseItem.Checked = !pauseItem.Checked; };
+
+        timer = new System.Windows.Forms.Timer();
+        timer.Interval = 3000;
+        timer.Tick += delegate { StartScan(); };
+        timer.Start();
+    }
+
+    private static Icon MakeIcon()
+    {
+        using (Bitmap bitmap = new Bitmap(32, 32))
+        using (Graphics g = Graphics.FromImage(bitmap))
+        using (Brush green = new SolidBrush(Color.FromArgb(30, 215, 96)))
+        using (Pen white = new Pen(Color.White, 2.2f))
+        {
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.FillEllipse(green, 1, 1, 30, 30);
+            g.DrawArc(white, 7, 9, 18, 10, 205, 125);
+            white.Width = 1.8f;
+            g.DrawArc(white, 9, 15, 14, 8, 205, 125);
+            white.Width = 1.5f;
+            g.DrawArc(white, 11, 21, 10, 5, 205, 125);
+            return Icon.FromHandle(bitmap.GetHicon());
+        }
+    }
+
+    private void StartScan()
+    {
+        if (paused || Interlocked.Exchange(ref scanRunning, 1) != 0) return;
+        ThreadPool.QueueUserWorkItem(delegate {
+            try
+            {
+                string reason = FindAdText();
+                if (reason == null) adWasVisible = false;
+                else if (!adWasVisible && DateTime.UtcNow >= nextRestart)
+                {
+                    adWasVisible = true;
+                    nextRestart = DateTime.UtcNow.AddSeconds(60);
+                    RestartSpotify(reason);
+                }
+            }
+            catch { }
+            finally { Interlocked.Exchange(ref scanRunning, 0); }
+        });
+    }
+
+    private string FindAdText()
+    {
+        AutomationElement root = AutomationElement.RootElement;
+        AutomationElementCollection windows = root.FindAll(TreeScope.Children, Condition.TrueCondition);
+        for (int i = 0; i < windows.Count; i++)
+        {
+            AutomationElement window = windows[i];
+            int pid;
+            try { pid = window.Current.ProcessId; }
+            catch { continue; }
+            try
+            {
+                using (Process process = Process.GetProcessById(pid))
+                    if (!String.Equals(process.ProcessName, "Spotify", StringComparison.OrdinalIgnoreCase)) continue;
+            }
+            catch { continue; }
+
+            List<string> labels = new List<string>();
+            try
+            {
+                string title = window.Current.Name;
+                if (!String.IsNullOrEmpty(title)) labels.Add(title);
+                AutomationElementCollection descendants = window.FindAll(TreeScope.Descendants, Condition.TrueCondition);
+                for (int j = 0; j < descendants.Count; j++)
+                {
+                    try
+                    {
+                        string name = descendants[j].Current.Name;
+                        if (!String.IsNullOrEmpty(name)) labels.Add(name);
+                    }
+                    catch { }
+                }
+            }
+            catch (COMException) { continue; }
+            string text = String.Join("\n", labels.ToArray());
+            foreach (Regex pattern in AdPatterns) if (pattern.IsMatch(text)) return "реклама";
+            foreach (Regex pattern in OfferPatterns) if (pattern.IsMatch(text)) return "предложение Premium";
+        }
+        return null;
+    }
+
+    private void RestartSpotify(string reason)
+    {
+        try
+        {
+            tray.BalloonTipTitle = "Spotify Skip";
+            tray.BalloonTipText = "Обнаружено: " + reason + ". Перезапускаю Spotify.";
+            tray.ShowBalloonTip(2500);
+            foreach (Process process in Process.GetProcessesByName("Spotify"))
+            {
+                try { process.Kill(); process.WaitForExit(5000); }
+                catch { }
+                finally { process.Dispose(); }
+            }
+            Thread.Sleep(1500);
+            string local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Spotify", "Spotify.exe");
+            string programFiles = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Spotify", "Spotify.exe");
+            string x86 = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Spotify", "Spotify.exe");
+            string executable = File.Exists(local) ? local : (File.Exists(programFiles) ? programFiles : (File.Exists(x86) ? x86 : null));
+            if (executable != null) Process.Start(executable);
+            else Process.Start(new ProcessStartInfo("spotify:") { UseShellExecute = true });
+            Thread.Sleep(25000);
+        }
+        catch
+        {
+            try { tray.BalloonTipText = "Не удалось перезапустить Spotify. Откройте его вручную."; tray.ShowBalloonTip(3000); }
+            catch { }
+        }
+    }
+
+    protected override void ExitThreadCore()
+    {
+        timer.Stop();
+        tray.Visible = false;
+        tray.Dispose();
+        timer.Dispose();
+        base.ExitThreadCore();
+    }
+
+    [STAThread]
+    private static void Main()
+    {
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        Application.Run(new SpotifySkipContext());
+    }
+}
+
