@@ -51,6 +51,22 @@ internal sealed class SpotifySkipContext : ApplicationContext
     private static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")]
     private static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out POINT point);
+    [DllImport("user32.dll")]
+    private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")]
+    private static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extraInfo);
+
+    private const uint MouseLeftDown = 0x0002;
+    private const uint MouseLeftUp = 0x0004;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT { public int X, Y; }
 
     public SpotifySkipContext()
     {
@@ -296,6 +312,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
 
     private void WaitForPlayback(bool browser, IntPtr browserWindow)
     {
+        DateTime started = DateTime.UtcNow;
         DateTime deadline = DateTime.UtcNow.AddSeconds(45);
         while (DateTime.UtcNow < deadline)
         {
@@ -308,7 +325,12 @@ internal sealed class SpotifySkipContext : ApplicationContext
                     catch { }
                 }
                 if (window == null) window = FindSpotifyWindow(browser);
-                if (window != null && TryResumePlayback(window)) return;
+                if (window != null)
+                {
+                    if (TryResumePlayback(window)) return;
+                    // UI Automation sometimes exposes the player but not its Play button.
+                    if (DateTime.UtcNow >= started.AddSeconds(8) && ClickPlayAtKnownLayout(window)) return;
+                }
             }
             catch { }
             Thread.Sleep(1000);
@@ -371,6 +393,45 @@ internal sealed class SpotifySkipContext : ApplicationContext
             return true;
         }
         catch { return false; }
+    }
+
+    private static bool ClickPlayAtKnownLayout(AutomationElement window)
+    {
+        IntPtr hWnd;
+        try { hWnd = new IntPtr(window.Current.NativeWindowHandle); }
+        catch { return false; }
+        if (hWnd == IntPtr.Zero) return false;
+
+        RECT rect;
+        if (!GetWindowRect(hWnd, out rect)) return false;
+        int width = rect.Right - rect.Left;
+        int height = rect.Bottom - rect.Top;
+        // The fallback is only for a normal large Spotify window, matching the user's layout.
+        if (width < 900 || height < 550) return false;
+
+        int x = rect.Left + width / 2;
+        int y = rect.Top + (int)(height * 0.933);
+        IntPtr previousWindow = GetForegroundWindow();
+        POINT previousCursor;
+        bool hadCursor = GetCursorPos(out previousCursor);
+        ShowWindowAsync(hWnd, 9); // SW_RESTORE
+        if (!SetForegroundWindow(hWnd)) return false;
+
+        try
+        {
+            Thread.Sleep(250);
+            if (!SetCursorPos(x, y)) return false;
+            Thread.Sleep(80);
+            mouse_event(MouseLeftDown, 0, 0, 0, UIntPtr.Zero);
+            mouse_event(MouseLeftUp, 0, 0, 0, UIntPtr.Zero);
+            Thread.Sleep(150);
+            return true;
+        }
+        finally
+        {
+            if (hadCursor) SetCursorPos(previousCursor.X, previousCursor.Y);
+            if (previousWindow != IntPtr.Zero && previousWindow != hWnd) SetForegroundWindow(previousWindow);
+        }
     }
 
     protected override void ExitThreadCore()
