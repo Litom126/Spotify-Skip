@@ -45,28 +45,20 @@ internal sealed class SpotifySkipContext : ApplicationContext
         new Regex(@"(без рекламы|убрать рекламу|без объявлений)[\s\S]{0,80}(premium|премиум)", RegexOptions.IgnoreCase)
     };
 
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint message, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
     [DllImport("user32.dll")]
-    private static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")]
-    private static extern bool SetForegroundWindow(IntPtr hWnd);
-    [DllImport("user32.dll")]
-    private static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
-    [DllImport("user32.dll")]
-    private static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
-    [DllImport("user32.dll")]
-    private static extern bool GetCursorPos(out POINT point);
-    [DllImport("user32.dll")]
-    private static extern bool SetCursorPos(int x, int y);
-    [DllImport("user32.dll")]
-    private static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extraInfo);
+    private static extern bool PostMessage(IntPtr hWnd, uint message, IntPtr wParam, IntPtr lParam);
 
-    private const uint MouseLeftDown = 0x0002;
-    private const uint MouseLeftUp = 0x0004;
+    private const uint WmAppCommand = 0x0319;
+    private const uint WmKeyDown = 0x0100;
+    private const uint WmKeyUp = 0x0101;
+    private const uint SmtoAbortIfHung = 0x0002;
+    private const int AppCommandBrowserRefresh = 3;
+    private const int AppCommandMediaPlay = 46;
+    private const int VkF5 = 0x74;
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct RECT { public int Left, Top, Right, Bottom; }
-    [StructLayout(LayoutKind.Sequential)]
-    private struct POINT { public int X, Y; }
+    private enum PlaybackResult { Unavailable, AlreadyPlaying, Started }
 
     public SpotifySkipContext()
     {
@@ -299,21 +291,17 @@ internal sealed class SpotifySkipContext : ApplicationContext
     private static void ReloadBrowserWindow(IntPtr hWnd)
     {
         if (hWnd == IntPtr.Zero) return;
-        IntPtr previous = GetForegroundWindow();
-        ShowWindowAsync(hWnd, 9); // SW_RESTORE
-        if (SetForegroundWindow(hWnd))
-        {
-            Thread.Sleep(250);
-            SendKeys.SendWait("{F5}");
-            Thread.Sleep(800);
-            if (previous != IntPtr.Zero && previous != hWnd) SetForegroundWindow(previous);
-        }
+        if (SendAppCommand(hWnd, AppCommandBrowserRefresh)) return;
+        // Post refresh keystrokes to this window; do not move the user's cursor or focus.
+        PostMessage(hWnd, WmKeyDown, (IntPtr)VkF5, IntPtr.Zero);
+        PostMessage(hWnd, WmKeyUp, (IntPtr)VkF5, IntPtr.Zero);
     }
 
     private void WaitForPlayback(bool browser, IntPtr browserWindow)
     {
         DateTime started = DateTime.UtcNow;
         DateTime deadline = DateTime.UtcNow.AddSeconds(45);
+        bool mediaCommandTried = false;
         while (DateTime.UtcNow < deadline)
         {
             try
@@ -327,21 +315,34 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 if (window == null) window = FindSpotifyWindow(browser);
                 if (window != null)
                 {
-                    if (TryResumePlayback(window)) return;
-                    // UI Automation sometimes exposes the player but not its Play button.
-                    if (DateTime.UtcNow >= started.AddSeconds(8) && ClickPlayAtKnownLayout(window)) return;
+                    PlaybackResult state = TryResumePlayback(window);
+                    if (state == PlaybackResult.AlreadyPlaying)
+                    {
+                        Notify("Spotify уже воспроизводит музыку.");
+                        return;
+                    }
+                    if (state == PlaybackResult.Started)
+                    {
+                        Notify("Нажал Play через интерфейс Spotify.");
+                        return;
+                    }
+                    // Direct application command: no cursor movement and no focus switch.
+                    if (!mediaCommandTried && DateTime.UtcNow >= started.AddSeconds(8))
+                    {
+                        mediaCommandTried = true;
+                        IntPtr hWnd = new IntPtr(window.Current.NativeWindowHandle);
+                        if (SendAppCommand(hWnd, AppCommandMediaPlay))
+                        {
+                            Notify("Play-команда отправлена прямо окну Spotify.");
+                            return;
+                        }
+                    }
                 }
             }
             catch { }
             Thread.Sleep(1000);
         }
-        try
-        {
-            tray.BalloonTipTitle = "Spotify Skip by Litom";
-            tray.BalloonTipText = "Spotify открылся, но кнопку Play найти не удалось.";
-            tray.ShowBalloonTip(3000);
-        }
-        catch { }
+        Notify("Не удалось найти кнопку Play или отправить команду Spotify.");
     }
 
     private AutomationElement FindSpotifyWindow(bool browser)
@@ -365,7 +366,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
         return null;
     }
 
-    private static bool TryResumePlayback(AutomationElement window)
+    private static PlaybackResult TryResumePlayback(AutomationElement window)
     {
         AutomationElementCollection buttons = window.FindAll(
             TreeScope.Descendants,
@@ -377,7 +378,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
             {
                 string name = buttons[i].Current.Name ?? "";
                 if (!buttons[i].Current.IsEnabled || buttons[i].Current.IsOffscreen) continue;
-                if (Regex.IsMatch(name, @"^(pause|пауза)", RegexOptions.IgnoreCase)) return true;
+                if (Regex.IsMatch(name, @"^(pause|пауза)", RegexOptions.IgnoreCase)) return PlaybackResult.AlreadyPlaying;
                 if (Regex.IsMatch(name, @"^(play|воспроизвести)", RegexOptions.IgnoreCase))
                 {
                     playButton = buttons[i];
@@ -386,52 +387,32 @@ internal sealed class SpotifySkipContext : ApplicationContext
             }
             catch { }
         }
-        if (playButton == null) return false;
+        if (playButton == null) return PlaybackResult.Unavailable;
         try
         {
             ((InvokePattern)playButton.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
-            return true;
+            return PlaybackResult.Started;
         }
-        catch { return false; }
+        catch { return PlaybackResult.Unavailable; }
     }
 
-    private static bool ClickPlayAtKnownLayout(AutomationElement window)
+    private void Notify(string message)
     {
-        IntPtr hWnd;
-        try { hWnd = new IntPtr(window.Current.NativeWindowHandle); }
-        catch { return false; }
-        if (hWnd == IntPtr.Zero) return false;
-
-        RECT rect;
-        if (!GetWindowRect(hWnd, out rect)) return false;
-        int width = rect.Right - rect.Left;
-        int height = rect.Bottom - rect.Top;
-        // The fallback is only for a normal large Spotify window, matching the user's layout.
-        if (width < 900 || height < 550) return false;
-
-        int x = rect.Left + width / 2;
-        int y = rect.Top + (int)(height * 0.933);
-        IntPtr previousWindow = GetForegroundWindow();
-        POINT previousCursor;
-        bool hadCursor = GetCursorPos(out previousCursor);
-        ShowWindowAsync(hWnd, 9); // SW_RESTORE
-        if (!SetForegroundWindow(hWnd)) return false;
-
         try
         {
-            Thread.Sleep(250);
-            if (!SetCursorPos(x, y)) return false;
-            Thread.Sleep(80);
-            mouse_event(MouseLeftDown, 0, 0, 0, UIntPtr.Zero);
-            mouse_event(MouseLeftUp, 0, 0, 0, UIntPtr.Zero);
-            Thread.Sleep(150);
-            return true;
+            tray.BalloonTipTitle = "Spotify Skip by Litom";
+            tray.BalloonTipText = message;
+            tray.ShowBalloonTip(3500);
         }
-        finally
-        {
-            if (hadCursor) SetCursorPos(previousCursor.X, previousCursor.Y);
-            if (previousWindow != IntPtr.Zero && previousWindow != hWnd) SetForegroundWindow(previousWindow);
-        }
+        catch { }
+    }
+
+    private static bool SendAppCommand(IntPtr hWnd, int command)
+    {
+        if (hWnd == IntPtr.Zero) return false;
+        IntPtr result;
+        IntPtr sent = SendMessageTimeout(hWnd, WmAppCommand, hWnd, (IntPtr)(command << 16), SmtoAbortIfHung, 1500, out result);
+        return sent != IntPtr.Zero;
     }
 
     protected override void ExitThreadCore()
