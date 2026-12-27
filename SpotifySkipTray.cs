@@ -24,25 +24,13 @@ internal sealed class SpotifySkipContext : ApplicationContext
     private bool detectionIsBrowser;
     private IntPtr detectionWindow;
 
-    private static readonly Regex[] AdPatterns = new Regex[] {
-        new Regex(@"\badvertisement\b", RegexOptions.IgnoreCase),
-        new Regex(@"\bsponsored\b", RegexOptions.IgnoreCase),
-        new Regex(@"\bskip ad\b", RegexOptions.IgnoreCase),
-        new Regex(@"\bad\b", RegexOptions.IgnoreCase),
-        new Regex(@"реклам", RegexOptions.IgnoreCase),
-        new Regex(@"спонсор", RegexOptions.IgnoreCase)
+    private static readonly Regex[] AdMarkerPatterns = new Regex[] {
+        new Regex(@"^\s*(?:ad|advertisement)(?:\s+\d+\s+(?:of|/)\s+\d+)?\s*$", RegexOptions.IgnoreCase),
+        new Regex(@"^\s*(?:реклама|объявление)(?:\s+\d+\s+из\s+\d+)?\s*$", RegexOptions.IgnoreCase)
     };
-    private static readonly Regex[] OfferPatterns = new Regex[] {
-        new Regex(@"\btry spotify premium\b", RegexOptions.IgnoreCase),
-        new Regex(@"\bget premium\b", RegexOptions.IgnoreCase),
-        new Regex(@"\btry premium\b", RegexOptions.IgnoreCase),
-        new Regex(@"\bget spotify premium\b", RegexOptions.IgnoreCase),
-        new Regex(@"\bupgrade to premium\b", RegexOptions.IgnoreCase),
-        new Regex(@"\btry premium free\b", RegexOptions.IgnoreCase),
-        new Regex(@"\bgo premium\b", RegexOptions.IgnoreCase),
-        new Regex(@"(перейти|купить|попробовать|получить|оформить)[\s\S]{0,35}(spotify\s+)?(premium|премиум)", RegexOptions.IgnoreCase),
-        new Regex(@"(premium|премиум)[\s\S]{0,80}(без рекламы|убрать рекламу|без объявлений)", RegexOptions.IgnoreCase),
-        new Regex(@"(без рекламы|убрать рекламу|без объявлений)[\s\S]{0,80}(premium|премиум)", RegexOptions.IgnoreCase)
+    private static readonly Regex[] PremiumOfferPatterns = new Regex[] {
+        new Regex(@"^\s*(?:try|get|upgrade to|go to|switch to)\s+(?:spotify\s+)?premium(?:\b.*)?$", RegexOptions.IgnoreCase),
+        new Regex(@"^\s*(?:купить|перейти на|попробовать|оформить|подключить)\s+(?:spotify\s+)?(?:premium|премиум)(?:\b.*)?$", RegexOptions.IgnoreCase)
     };
 
     [DllImport("user32.dll", SetLastError = true)]
@@ -225,12 +213,24 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 }
             }
             catch (COMException) { continue; }
-            string text = String.Join("\n", labels.ToArray());
-            // Check Premium offers first: their copy often also contains the word "реклама".
-            foreach (Regex pattern in OfferPatterns)
-                if (pattern.IsMatch(text)) { SetDetectionTarget(isBrowserProcess, window); return "предложение Premium"; }
-            foreach (Regex pattern in AdPatterns)
-                if (pattern.IsMatch(text)) { SetDetectionTarget(isBrowserProcess, window); return "реклама"; }
+            bool explicitAdMarker = false;
+            foreach (string label in labels)
+            {
+                foreach (Regex pattern in AdMarkerPatterns)
+                    if (pattern.IsMatch(label.Trim())) { explicitAdMarker = true; break; }
+                if (explicitAdMarker) break;
+            }
+            // Do not restart for Premium promos or ad-related copy elsewhere in the app.
+            if (!explicitAdMarker) continue;
+            bool premiumOffer = false;
+            foreach (string label in labels)
+            {
+                foreach (Regex pattern in PremiumOfferPatterns)
+                    if (pattern.IsMatch(label.Trim())) { premiumOffer = true; break; }
+                if (premiumOffer) break;
+            }
+            SetDetectionTarget(isBrowserProcess, window);
+            return premiumOffer ? "реклама Premium" : "реклама";
         }
         return null;
     }
