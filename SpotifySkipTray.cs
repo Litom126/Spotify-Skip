@@ -37,6 +37,10 @@ internal sealed class SpotifySkipContext : ApplicationContext
     private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint message, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
     [DllImport("user32.dll")]
     private static extern bool PostMessage(IntPtr hWnd, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
+    private static extern void keybd_event(byte virtualKey, byte scanCode, uint flags, UIntPtr extraInfo);
 
     private const uint WmAppCommand = 0x0319;
     private const uint WmKeyDown = 0x0100;
@@ -44,6 +48,8 @@ internal sealed class SpotifySkipContext : ApplicationContext
     private const uint SmtoAbortIfHung = 0x0002;
     private const int AppCommandBrowserRefresh = 3;
     private const int AppCommandMediaPlay = 46;
+    private const byte VkMediaPlayPause = 0xB3;
+    private const uint KeyeventfKeyup = 0x0002;
     private const int VkF5 = 0x74;
 
     private enum PlaybackResult { Unavailable, AlreadyPlaying, Started }
@@ -326,14 +332,21 @@ internal sealed class SpotifySkipContext : ApplicationContext
                         Notify("Нажал Play через интерфейс Spotify.");
                         return;
                     }
-                    // Direct application command: no cursor movement and no focus switch.
+                    // Foreground Spotify can receive a direct Play command. In the background,
+                    // use the Windows media key so the current media session can resume without focus.
                     if (!mediaCommandTried && DateTime.UtcNow >= started.AddSeconds(8))
                     {
                         mediaCommandTried = true;
                         IntPtr hWnd = new IntPtr(window.Current.NativeWindowHandle);
-                        if (SendAppCommand(hWnd, AppCommandMediaPlay))
+                        bool spotifyIsForeground = GetForegroundWindow() == hWnd;
+                        if (spotifyIsForeground && SendAppCommand(hWnd, AppCommandMediaPlay))
                         {
-                            Notify("Play-команда отправлена прямо окну Spotify.");
+                            Notify("Play-команда отправлена окну Spotify.");
+                            return;
+                        }
+                        if (!spotifyIsForeground && SendGlobalMediaPlayPause())
+                        {
+                            Notify("Отправлена системная команда Play/Pause для фонового Spotify.");
                             return;
                         }
                     }
@@ -413,6 +426,13 @@ internal sealed class SpotifySkipContext : ApplicationContext
         IntPtr result;
         IntPtr sent = SendMessageTimeout(hWnd, WmAppCommand, hWnd, (IntPtr)(command << 16), SmtoAbortIfHung, 1500, out result);
         return sent != IntPtr.Zero;
+    }
+
+    private static bool SendGlobalMediaPlayPause()
+    {
+        keybd_event(VkMediaPlayPause, 0, 0, UIntPtr.Zero);
+        keybd_event(VkMediaPlayPause, 0, KeyeventfKeyup, UIntPtr.Zero);
+        return true;
     }
 
     protected override void ExitThreadCore()
