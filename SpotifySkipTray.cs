@@ -19,6 +19,9 @@ internal sealed class SpotifySkipContext : ApplicationContext
     private int scanRunning;
     private bool adWasVisible;
     private DateTime nextRestart = DateTime.MinValue;
+    private int regularAdCount;
+    private int premiumOfferCount;
+    private string counterFile;
 
     private static readonly Regex[] AdPatterns = new Regex[] {
         new Regex(@"\badvertisement\b", RegexOptions.IgnoreCase),
@@ -35,6 +38,8 @@ internal sealed class SpotifySkipContext : ApplicationContext
 
     public SpotifySkipContext()
     {
+        counterFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SpotifySkip", "test-counters.txt");
+        LoadCounters();
         statusItem = new ToolStripMenuItem("Статус: ищу Spotify") { Enabled = false };
         pauseItem = new ToolStripMenuItem("Приостановить") { CheckOnClick = true };
         pauseItem.CheckedChanged += delegate {
@@ -51,7 +56,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
 
         tray = new NotifyIcon();
         tray.Icon = MakeIcon();
-        tray.Text = "Spotify Skip — наблюдение включено";
+        tray.Text = BuildTooltip();
         tray.ContextMenuStrip = menu;
         tray.Visible = true;
         tray.DoubleClick += delegate { pauseItem.Checked = !pauseItem.Checked; };
@@ -92,12 +97,57 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 {
                     adWasVisible = true;
                     nextRestart = DateTime.UtcNow.AddSeconds(60);
+                    if (reason == "реклама") regularAdCount++;
+                    else premiumOfferCount++;
+                    SaveCounters();
+                    RefreshTooltip();
                     RestartSpotify(reason);
                 }
             }
             catch { }
             finally { Interlocked.Exchange(ref scanRunning, 0); }
         });
+    }
+
+    private void LoadCounters()
+    {
+        try
+        {
+            string[] values = File.ReadAllLines(counterFile);
+            if (values.Length > 0) Int32.TryParse(values[0], out regularAdCount);
+            if (values.Length > 1) Int32.TryParse(values[1], out premiumOfferCount);
+        }
+        catch { }
+    }
+
+    private void SaveCounters()
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(counterFile));
+            File.WriteAllLines(counterFile, new string[] { regularAdCount.ToString(), premiumOfferCount.ToString() });
+        }
+        catch { }
+    }
+
+    private string BuildTooltip()
+    {
+        long total = (long)regularAdCount + premiumOfferCount;
+        string tooltip = "Тест | скипы: " + total + " | реклама: " + regularAdCount + " | Premium: " + premiumOfferCount;
+        if (tooltip.Length > 63) tooltip = tooltip.Substring(0, 63);
+        return tooltip;
+    }
+
+    private void RefreshTooltip()
+    {
+        if (tray == null) return;
+        ContextMenuStrip menu = tray.ContextMenuStrip;
+        if (menu != null && menu.InvokeRequired)
+        {
+            try { menu.BeginInvoke(new MethodInvoker(delegate { tray.Text = BuildTooltip(); })); }
+            catch { }
+        }
+        else tray.Text = BuildTooltip();
     }
 
     private string FindAdText()
