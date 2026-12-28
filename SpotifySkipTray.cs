@@ -14,9 +14,9 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyProduct("Spotify Skip")]
 [assembly: System.Reflection.AssemblyCompany("Litom")]
-[assembly: System.Reflection.AssemblyVersion("0.8.9.0")]
-[assembly: System.Reflection.AssemblyFileVersion("0.8.9.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("0.8.9 Beta")]
+[assembly: System.Reflection.AssemblyVersion("0.9.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("0.9.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("0.9.0 Beta")]
 
 internal sealed class SpotifySkipContext : ApplicationContext
 {
@@ -25,6 +25,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
     private readonly ToolStripMenuItem pauseItem;
     private readonly System.Windows.Forms.Timer timer;
     private volatile bool paused;
+    private volatile bool preserveVolume;
     private int scanRunning;
     private int consecutiveAttempts;
     private DateTime nextRestart = DateTime.MinValue;
@@ -134,6 +135,26 @@ internal sealed class SpotifySkipContext : ApplicationContext
         menu.Items.Add(new ToolStripMenuItem("Spotify Skip v" + Application.ProductVersion + " by Litom") { Enabled = false });
         menu.Items.Add(statusItem);
         menu.Items.Add(new ToolStripSeparator());
+        string volumeSetting = Path.Combine(Path.GetDirectoryName(counterFile), "volume-off");
+        preserveVolume = !File.Exists(volumeSetting);
+        var volumeItem = new ToolStripMenuItem("Сохранять громкость Spotify") {
+            Checked = preserveVolume, CheckOnClick = true
+        };
+        volumeItem.Click += delegate {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(volumeSetting));
+                if (volumeItem.Checked) File.Delete(volumeSetting);
+                else File.WriteAllText(volumeSetting, "off");
+                preserveVolume = volumeItem.Checked;
+            }
+            catch
+            {
+                volumeItem.Checked = preserveVolume;
+                Notify("Не удалось сохранить настройку громкости.");
+            }
+        };
+        menu.Items.Add(volumeItem);
         menu.Items.Add("Сохранить диагностику окон", null, delegate { SaveWindowDiagnostics(); });
         menu.Items.Add(pauseItem);
         menu.Items.Add("Выход", null, delegate { ExitThread(); });
@@ -182,10 +203,6 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 {
                     consecutiveAttempts++;
                     nextRestart = DateTime.UtcNow.AddSeconds(consecutiveAttempts == 1 ? 45 : 180);
-                    skippedCount++;
-                    SaveCounters();
-                    RefreshTooltip();
-                    LogState("restart requested " + hit.Reason);
                     RestartSpotify(hit);
                 }
             }
@@ -536,11 +553,102 @@ internal sealed class SpotifySkipContext : ApplicationContext
         }
     }
 
+    // Spotify exposes its own 0..1 range even when the player is offscreen.
+    private static RangeValuePattern PlayerVolume()
+    {
+        IntPtr handle = IntPtr.Zero;
+        var ids = new HashSet<int>();
+        foreach (Process process in Process.GetProcessesByName("Spotify"))
+        {
+            using (process)
+            {
+                ids.Add(process.Id);
+                if (handle == IntPtr.Zero) handle = process.MainWindowHandle;
+            }
+        }
+        if (handle == IntPtr.Zero && ids.Count != 0)
+        {
+            EnumWindows(delegate(IntPtr candidate, IntPtr unused) {
+                uint pid;
+                GetWindowThreadProcessId(candidate, out pid);
+                if (!ids.Contains((int)pid)) return true;
+                var name = new StringBuilder(128);
+                GetClassName(candidate, name, name.Capacity);
+                if (name.ToString() != "Chrome_WidgetWin_1") return true;
+                handle = candidate;
+                return false;
+            }, IntPtr.Zero);
+        }
+        if (handle == IntPtr.Zero) return null;
+        var player = AutomationElement.FromHandle(handle);
+        var sliders = player.FindAll(TreeScope.Descendants,
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Slider));
+        foreach (AutomationElement slider in sliders)
+        {
+            if (!Regex.IsMatch(slider.Current.Name ?? "",
+                @"громкост|гучніст|гучност|\bvolume\b", RegexOptions.IgnoreCase)) continue;
+            object pattern;
+            if (!slider.TryGetCurrentPattern(RangeValuePattern.Pattern, out pattern)) continue;
+            var range = (RangeValuePattern)pattern;
+            var info = range.Current;
+            if (info.Minimum == 0 && info.Maximum == 1 && !info.IsReadOnly) return range;
+        }
+        return null;
+    }
+
+    private double? SyncVolume(double? target, int timeout)
+    {
+        var clock = Stopwatch.StartNew();
+        var task = System.Threading.Tasks.Task.Factory.StartNew<double?>(delegate {
+            while (!paused && clock.ElapsedMilliseconds < timeout)
+            {
+                try
+                {
+                    var range = PlayerVolume();
+                    if (range != null)
+                    {
+                        double value = range.Current.Value;
+                        if (!target.HasValue && value >= 0 && value <= 1) return value;
+                        if (target.HasValue && !paused && clock.ElapsedMilliseconds < timeout)
+                        {
+                            if (Math.Abs(value - target.Value) > 0.001) range.SetValue(target.Value);
+                            Thread.Sleep(300);
+                            var check = PlayerVolume();
+                            if (check != null && Math.Abs(check.Current.Value - target.Value) <= 0.001)
+                                return target;
+                        }
+                    }
+                }
+                catch (Exception) { /* Player controls are recreated during startup. */ }
+                Thread.Sleep(200);
+            }
+            return null;
+        });
+        return task.Wait(timeout + 400) ? task.Result : null;
+    }
+
     private void RestartSpotify(Detection hit)
     {
         var startup = new CancellationTokenSource();
         try
         {
+            double? volume = null;
+            if (hit.Browser == IntPtr.Zero && preserveVolume)
+            {
+                volume = SyncVolume(null, 1800);
+                if (paused) return;
+                if (!volume.HasValue)
+                {
+                    LogState("volume read failed; restart cancelled");
+                    Notify("Не удалось прочитать громкость. Spotify оставлен открытым.");
+                    return;
+                }
+                LogState("volume saved " + volume.Value.ToString("P0"));
+            }
+            skippedCount++;
+            SaveCounters();
+            RefreshTooltip();
+            LogState("restart requested " + hit.Reason);
             Notify("Обнаружено: " + hit.Reason + ". Обновляю Spotify.");
             if (hit.Browser != IntPtr.Zero)
             {
@@ -587,7 +695,18 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 Process.Start(new ProcessStartInfo(executable ?? "spotify:") { UseShellExecute = true });
                 LogState("foreground launch requested");
             }
-            WaitForPlayback(false, IntPtr.Zero);
+            if (volume.HasValue)
+            {
+                Thread.Sleep(2200);
+                if (!SyncVolume(volume, 15000).HasValue)
+                {
+                    LogState("volume restore unconfirmed; Play withheld");
+                    if (!paused) Notify("Не удалось вернуть громкость. Проверь ползунок Spotify перед Play.");
+                    return;
+                }
+                LogState("volume restored " + volume.Value.ToString("P0"));
+            }
+            WaitForPlayback(false, IntPtr.Zero, volume.HasValue);
         }
         catch (Exception e)
         {
@@ -607,12 +726,12 @@ internal sealed class SpotifySkipContext : ApplicationContext
         PostMessage(hWnd, WmKeyUp, (IntPtr)VkF5, IntPtr.Zero);
     }
 
-    private void WaitForPlayback(bool browser, IntPtr browserWindow)
+    private void WaitForPlayback(bool browser, IntPtr browserWindow, bool playerReady = false)
     {
         DateTime deadline = DateTime.UtcNow.AddSeconds(40);
         bool sent = false;
         bool invoked = false;
-        Thread.Sleep(2500);
+        if (!playerReady) Thread.Sleep(2500);
         while (!paused && DateTime.UtcNow < deadline)
         {
             try
