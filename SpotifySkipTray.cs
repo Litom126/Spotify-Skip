@@ -14,9 +14,9 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyProduct("Spotify Skip")]
 [assembly: System.Reflection.AssemblyCompany("Litom")]
-[assembly: System.Reflection.AssemblyVersion("0.9.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("0.9.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("0.9.0 Beta")]
+[assembly: System.Reflection.AssemblyVersion("0.9.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("0.9.1.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("0.9.1 Beta")]
 
 internal sealed class SpotifySkipContext : ApplicationContext
 {
@@ -512,11 +512,12 @@ internal sealed class SpotifySkipContext : ApplicationContext
                String.Equals(processName, "applicationframehost", StringComparison.OrdinalIgnoreCase);
     }
 
-    // Only handle the first player window created during this launch.
-    private static void WatchStartup(IntPtr previous, CancellationToken stop)
+    // Chromium may replace its initial window or restore it while loading the player.
+    private void WatchStartup(IntPtr previous, CancellationToken stop)
     {
         var watch = Stopwatch.StartNew();
-        while (!stop.IsCancellationRequested && watch.ElapsedMilliseconds < 12000)
+        long lastAction = -200;
+        while (!stop.IsCancellationRequested && !paused && watch.ElapsedMilliseconds < 22000)
         {
             try
             {
@@ -530,26 +531,29 @@ internal sealed class SpotifySkipContext : ApplicationContext
                     using (process)
                     {
                         if (process.Id == pid) playerActive = true;
-                        IntPtr handle = process.MainWindowHandle;
+                        IntPtr handle = process.Id == pid ? active : process.MainWindowHandle;
                         if (handle == IntPtr.Zero) continue;
                         var name = new StringBuilder(128);
                         GetClassName(handle, name, name.Capacity);
-                        if (name.ToString() == "Chrome_WidgetWin_1") player = handle;
+                        if (name.ToString() == "Chrome_WidgetWin_1" && IsWindowVisible(handle) &&
+                            !IsIconic(handle) && (player == IntPtr.Zero || handle == active)) player = handle;
                     }
                 }
                 if (!playerActive && active != IntPtr.Zero) previous = active;
-                if (player != IntPtr.Zero)
+                if (player != IntPtr.Zero && watch.ElapsedMilliseconds - lastAction >= 150)
                 {
-                    if (stop.IsCancellationRequested || IsIconic(player)) return;
-                    ShowWindowAsync(player, ShowMinNoActivate);
-                    if (previous != IntPtr.Zero && GetForegroundWindow() == player)
+                    if (stop.IsCancellationRequested || paused) return;
+                    lastAction = watch.ElapsedMilliseconds;
+                    bool tookFocus = GetForegroundWindow() == player;
+                    if (tookFocus && previous != IntPtr.Zero && previous != player)
                         SetForegroundWindow(previous);
-                    return;
+                    ShowWindowAsync(player, ShowMinNoActivate);
+                    LogState("startup minimize at " + lastAction + "ms foreground=" + tookFocus);
                 }
             }
             catch (InvalidOperationException) { }
             catch (System.ComponentModel.Win32Exception) { }
-            Thread.Sleep(100);
+            Thread.Sleep(60);
         }
     }
 
@@ -596,7 +600,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
         return null;
     }
 
-    private double? SyncVolume(double? target, int timeout)
+    private double? SyncVolume(double? target, int timeout, bool background = false)
     {
         var clock = Stopwatch.StartNew();
         var task = System.Threading.Tasks.Task.Factory.StartNew<double?>(delegate {
@@ -611,6 +615,16 @@ internal sealed class SpotifySkipContext : ApplicationContext
                         if (!target.HasValue && value >= 0 && value <= 1) return value;
                         if (target.HasValue && !paused && clock.ElapsedMilliseconds < timeout)
                         {
+                            if (background)
+                            {
+                                string mode;
+                                HasAdCaption(out mode);
+                                if (mode == "foreground")
+                                {
+                                    Thread.Sleep(150);
+                                    continue;
+                                }
+                            }
                             if (Math.Abs(value - target.Value) > 0.001) range.SetValue(target.Value);
                             Thread.Sleep(300);
                             var check = PlayerVolume();
@@ -681,7 +695,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 var stop = startup.Token;
                 ThreadPool.QueueUserWorkItem(delegate { WatchStartup(previous, stop); });
                 long result = executable == null ? 0 :
-                    ShellExecute(IntPtr.Zero, "open", executable, "--minimized", null, ShowMinNoActivate).ToInt64();
+                    ShellExecute(IntPtr.Zero, "open", executable, "--autostart --minimized", null, ShowMinNoActivate).ToInt64();
                 if (result <= 32)
                 {
                     LogState("background launch via protocol");
@@ -698,7 +712,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
             if (volume.HasValue)
             {
                 Thread.Sleep(2200);
-                if (!SyncVolume(volume, 15000).HasValue)
+                if (!SyncVolume(volume, 15000, background).HasValue)
                 {
                     LogState("volume restore unconfirmed; Play withheld");
                     if (!paused) Notify("Не удалось вернуть громкость. Проверь ползунок Spotify перед Play.");
@@ -706,7 +720,8 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 }
                 LogState("volume restored " + volume.Value.ToString("P0"));
             }
-            WaitForPlayback(false, IntPtr.Zero, volume.HasValue);
+            WaitForPlayback(false, IntPtr.Zero, volume.HasValue, background);
+            if (background) Thread.Sleep(800);
         }
         catch (Exception e)
         {
@@ -726,7 +741,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
         PostMessage(hWnd, WmKeyUp, (IntPtr)VkF5, IntPtr.Zero);
     }
 
-    private void WaitForPlayback(bool browser, IntPtr browserWindow, bool playerReady = false)
+    private void WaitForPlayback(bool browser, IntPtr browserWindow, bool playerReady = false, bool background = false)
     {
         DateTime deadline = DateTime.UtcNow.AddSeconds(40);
         bool sent = false;
@@ -757,6 +772,16 @@ internal sealed class SpotifySkipContext : ApplicationContext
                         sent = Completed(play, 1500) && play.GetResults();
                         if (sent) continue;
                     }
+                }
+                // Avoid invoking UI controls in the background: the provider can activate its window.
+                if (background)
+                {
+                    if (!sent && media.Source == null && DateTime.UtcNow >= deadline.AddSeconds(-35))
+                    {
+                        var player = FindSpotifyWindow(false);
+                        if (player != null) sent = SendAppCommand(new IntPtr(player.Current.NativeWindowHandle), AppCommandMediaPlay);
+                    }
+                    continue;
                 }
                 AutomationElement window = browser ? AutomationElement.FromHandle(browserWindow) : FindSpotifyWindow(false);
                 if (window == null || (browser && !SpotifyPage(window.Current.Name))) continue;
