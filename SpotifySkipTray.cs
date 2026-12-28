@@ -14,18 +14,18 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyProduct("Spotify Skip")]
 [assembly: System.Reflection.AssemblyCompany("Litom")]
-[assembly: System.Reflection.AssemblyVersion("0.9.5.0")]
-[assembly: System.Reflection.AssemblyFileVersion("0.9.5.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("0.9.5 Beta")]
+[assembly: System.Reflection.AssemblyVersion("0.9.6.0")]
+[assembly: System.Reflection.AssemblyFileVersion("0.9.6.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("0.9.6 Beta")]
 
 internal sealed class SpotifySkipContext : ApplicationContext
 {
     private readonly NotifyIcon tray;
     private readonly ToolStripMenuItem statusItem;
-    private readonly ToolStripMenuItem pauseItem;
     private readonly System.Windows.Forms.Timer timer;
     private volatile bool paused;
-    private volatile bool protectAll;
+    private volatile bool restartEnabled;
+    private volatile bool autoplay;
     private volatile bool preserveVolume;
     private int scanRunning;
     private int consecutiveAttempts;
@@ -126,42 +126,19 @@ internal sealed class SpotifySkipContext : ApplicationContext
         LoadCounters();
         LoadMixerState();
         statusItem = new ToolStripMenuItem("Статус: ищу Spotify") { Enabled = false };
-        pauseItem = new ToolStripMenuItem("Приостановить") { CheckOnClick = true };
-        pauseItem.CheckedChanged += delegate {
-            paused = pauseItem.Checked;
-            pauseItem.Text = paused ? "Продолжить наблюдение" : "Приостановить";
-            statusItem.Text = paused ? "Статус: пауза" : "Статус: ищу Spotify";
-        };
-
         ContextMenuStrip menu = new ContextMenuStrip();
         menu.Items.Add(new ToolStripMenuItem("Spotify Skip v" + Application.ProductVersion + " by Litom") { Enabled = false });
         menu.Items.Add(statusItem);
         menu.Items.Add(new ToolStripSeparator());
-        string volumeSetting = Path.Combine(Path.GetDirectoryName(counterFile), "volume-off");
-        preserveVolume = !File.Exists(volumeSetting);
-        var volumeItem = new ToolStripMenuItem("Сохранять громкость Spotify") {
-            Checked = preserveVolume, CheckOnClick = true
-        };
-        volumeItem.Click += delegate {
-            try
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(volumeSetting));
-                if (volumeItem.Checked) File.Delete(volumeSetting);
-                else File.WriteAllText(volumeSetting, "off");
-                preserveVolume = volumeItem.Checked;
-            }
-            catch
-            {
-                volumeItem.Checked = preserveVolume;
-                Notify("Не удалось сохранить настройку громкости.");
-            }
-        };
-        menu.Items.Add(volumeItem);
-        var protectItem = new ToolStripMenuItem("Без перезапуска во всех фоновых приложениях") { CheckOnClick = true };
-        protectItem.CheckedChanged += delegate { protectAll = protectItem.Checked; };
-        menu.Items.Add(protectItem);
+        var autoItem = AddSwitch(menu, "Автоматический пропуск рекламы", "skip-off", delegate(bool on) {
+            paused = !on;
+            statusItem.Text = on ? "Статус: ищу Spotify" : "Статус: пауза";
+        });
+        AddSwitch(menu, "Перезапуск Spotify", "restart-off", delegate(bool on) { restartEnabled = on; });
+        AddSwitch(menu, "Автоматическое воспроизведение", "play-off", delegate(bool on) { autoplay = on; });
+        AddSwitch(menu, "Сохранять громкость Spotify", "volume-off", delegate(bool on) { preserveVolume = on; });
+        menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Сохранить диагностику окон", null, delegate { SaveWindowDiagnostics(); });
-        menu.Items.Add(pauseItem);
         menu.Items.Add("Выход", null, delegate { ExitThread(); });
 
         tray = new NotifyIcon();
@@ -170,12 +147,35 @@ internal sealed class SpotifySkipContext : ApplicationContext
         tray.ContextMenuStrip = menu;
         IntPtr menuHandle = menu.Handle;
         tray.Visible = true;
-        tray.DoubleClick += delegate { pauseItem.Checked = !pauseItem.Checked; };
+        tray.DoubleClick += delegate { autoItem.PerformClick(); };
 
         timer = new System.Windows.Forms.Timer();
         timer.Interval = 650;
         timer.Tick += delegate { StartScan(); };
         timer.Start();
+    }
+
+    private ToolStripMenuItem AddSwitch(ContextMenuStrip menu, string label, string file, Action<bool> apply)
+    {
+        string path = Path.Combine(Path.GetDirectoryName(counterFile), file);
+        var item = new ToolStripMenuItem(label) { Checked = !File.Exists(path), CheckOnClick = true };
+        apply(item.Checked);
+        item.Click += delegate {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                if (item.Checked) File.Delete(path);
+                else File.WriteAllText(path, "off");
+                apply(item.Checked);
+            }
+            catch
+            {
+                item.Checked = !item.Checked;
+                Notify("Не удалось сохранить настройку.");
+            }
+        };
+        menu.Items.Add(item);
+        return item;
     }
 
     private DateTime nextFullScan;
@@ -218,11 +218,11 @@ internal sealed class SpotifySkipContext : ApplicationContext
                     consecutiveAttempts = 0;
                 if (hit != null && DateTime.UtcNow >= nextRestart)
                 {
-                    if (ProtectGame())
+                    if (!restartEnabled || ProtectGame())
                     {
                         if (hit.Browser != IntPtr.Zero) return;
                         nextRestart = DateTime.UtcNow.AddSeconds(45);
-                        if (protectAll || media.Next) HandleGameAd();
+                        if (!restartEnabled || media.Next) HandleGameAd();
                         else RestartSpotify(hit, true);
                         return;
                     }
@@ -684,7 +684,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
             using (var app = Process.GetProcessById((int)pid))
             {
                 if (app.ProcessName.Equals("Spotify", StringComparison.OrdinalIgnoreCase)) return false;
-                if (protectAll || app.ProcessName.Equals("cs2", StringComparison.OrdinalIgnoreCase)) return true;
+                if (app.ProcessName.Equals("cs2", StringComparison.OrdinalIgnoreCase)) return true;
                 // A game overlay can briefly own the foreground window.
                 var games = Process.GetProcessesByName("cs2");
                 foreach (var game in games) game.Dispose();
@@ -870,6 +870,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
         try
         {
             double? volume = null;
+            bool volumeUnknown = false;
             if (!gaming && ProtectGame()) return;
             if (hit.Browser == IntPtr.Zero && preserveVolume)
             {
@@ -877,13 +878,17 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 if (paused) return;
                 if (!volume.HasValue)
                 {
-                    LogState("volume read failed; restart cancelled");
-                    Notify("Не удалось прочитать громкость. Spotify оставлен открытым.");
-                    return;
+                    volumeUnknown = true;
+                    LogState("volume unavailable; continuing without adjustment");
                 }
-                LogState("volume saved " + volume.Value.ToString("P0"));
+                else if (volume.Value >= 1.0)
+                {
+                    LogState("volume 100%; adjustment skipped");
+                    volume = null;
+                }
+                else LogState("volume saved " + volume.Value.ToString("P0"));
             }
-            if (paused || (!gaming && ProtectGame())) return;
+            if (paused || !restartEnabled || (!gaming && ProtectGame())) return;
             if (gaming && volume.HasValue)
             {
                 if (!VisitMixer(delegate(string id, ChannelVolume channel, float level) {
@@ -940,6 +945,11 @@ internal sealed class SpotifySkipContext : ApplicationContext
             {
                 Process.Start(new ProcessStartInfo(executable ?? "spotify:") { UseShellExecute = true });
                 LogState("foreground launch requested");
+            }
+            if (volumeUnknown && autoplay)
+            {
+                Notify("Spotify перезапущен. Проверь громкость перед Play.");
+                return;
             }
             if (gaming && volume.HasValue)
             {
@@ -1010,11 +1020,12 @@ internal sealed class SpotifySkipContext : ApplicationContext
 
     private void WaitForPlayback(bool browser, IntPtr browserWindow, double? volume = null, bool background = false, bool mixerReady = false)
     {
+        if (!autoplay || paused) return;
         DateTime deadline = DateTime.UtcNow.AddSeconds(40);
         bool sent = false;
         bool invoked = false;
         if (!volume.HasValue && !mixerReady) Thread.Sleep(2500);
-        while (!paused && DateTime.UtcNow < deadline)
+        while (autoplay && !paused && DateTime.UtcNow < deadline)
         {
             try
             {
@@ -1034,6 +1045,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
                     volume = confirmed;
                     if (paused) return;
                 }
+                if (!autoplay || paused) return;
                 if (media.Source != null)
                 {
                     if (media.State == "Playing")
@@ -1082,7 +1094,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
             finally { Thread.Sleep(1000); }
         }
         LogState("playback unconfirmed sent=" + (sent || invoked));
-        if (!paused) Notify(sent || invoked ? "Play отправлен, воспроизведение не подтверждено." : "Не удалось подтвердить запуск Spotify.");
+        if (autoplay && !paused) Notify(sent || invoked ? "Play отправлен, воспроизведение не подтверждено." : "Не удалось подтвердить запуск Spotify.");
     }
 
     private AutomationElement FindSpotifyWindow(bool browser)
