@@ -14,9 +14,9 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyProduct("Spotify Skip")]
 [assembly: System.Reflection.AssemblyCompany("Litom")]
-[assembly: System.Reflection.AssemblyVersion("0.9.2.0")]
-[assembly: System.Reflection.AssemblyFileVersion("0.9.2.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("0.9.2 Beta")]
+[assembly: System.Reflection.AssemblyVersion("0.9.3.0")]
+[assembly: System.Reflection.AssemblyFileVersion("0.9.3.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("0.9.3 Beta")]
 
 internal sealed class SpotifySkipContext : ApplicationContext
 {
@@ -26,7 +26,6 @@ internal sealed class SpotifySkipContext : ApplicationContext
     private readonly System.Windows.Forms.Timer timer;
     private volatile bool paused;
     private volatile bool protectAll;
-    private volatile bool exiting;
     private volatile bool preserveVolume;
     private int scanRunning;
     private int consecutiveAttempts;
@@ -193,7 +192,12 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 Detection hit = null;
                 if (captionConfirmed || (media.Ad && media.State == "Playing" && HasDesktop()))
                     hit = new Detection { Reason = captionConfirmed ? "реклама (заголовок Spotify)" : "реклама (медиасессия Windows)" };
-                else hit = ScanInterface();
+                else if (!ProtectGame())
+                {
+                    hit = ScanInterface();
+                    if (hit != null && hit.Browser == IntPtr.Zero && media.State == "Playing" &&
+                        media.Next && media.HasArtist && !caption && !media.Ad) hit = null;
+                }
                 LogState(mode + " " + media.State + " next=" + media.Next + " caption=" + caption +
                     " mediaAd=" + media.Ad + " uiBusy=" + uiBusy + " detected=" + (hit == null ? "-" : hit.Reason) +
                     " cooldown=" + (DateTime.UtcNow < nextRestart));
@@ -206,6 +210,12 @@ internal sealed class SpotifySkipContext : ApplicationContext
                     consecutiveAttempts = 0;
                 if (hit != null && DateTime.UtcNow >= nextRestart)
                 {
+                    if (ProtectGame())
+                    {
+                        nextRestart = DateTime.UtcNow.AddSeconds(12);
+                        if (hit.Browser == IntPtr.Zero) HandleGameAd();
+                        return;
+                    }
                     consecutiveAttempts++;
                     nextRestart = DateTime.UtcNow.AddSeconds(consecutiveAttempts == 1 ? 45 : 180);
                     RestartSpotify(hit);
@@ -663,6 +673,10 @@ internal sealed class SpotifySkipContext : ApplicationContext
             {
                 if (app.ProcessName.Equals("Spotify", StringComparison.OrdinalIgnoreCase)) return false;
                 if (protectAll || app.ProcessName.Equals("cs2", StringComparison.OrdinalIgnoreCase)) return true;
+                // A game overlay can briefly own the foreground window.
+                var games = Process.GetProcessesByName("cs2");
+                foreach (var game in games) game.Dispose();
+                if (games.Length > 0) return true;
             }
             var bounds = Screen.FromHandle(active).Bounds;
             WindowRect r;
@@ -672,79 +686,19 @@ internal sealed class SpotifySkipContext : ApplicationContext
         catch { return true; }
     }
 
-    // Never launch, activate or minimize a window in this path.
-    private void HandleGameAd(double? saved)
+    // No window messages, UI interaction or volume changes while a game is active.
+    private void HandleGameAd()
     {
-        LogState("game mode: keep existing player");
-        IntPtr player = IntPtr.Zero;
-        foreach (var p in Process.GetProcessesByName("Spotify"))
-            using (p) { if (player == IntPtr.Zero) player = p.MainWindowHandle; }
-        if (player != IntPtr.Zero) SendAppCommand(player, AppCommandBrowserRefresh);
-        bool muted = false;
-        try
+        var current = ReadMedia();
+        if (paused || current.Source == null || !current.Ad || current.State != "Playing") return;
+        if (!current.Next)
         {
-            var watch = Stopwatch.StartNew();
-            int clear = 0;
-            bool requestedPlay = false;
-            while (!paused && !exiting && watch.ElapsedMilliseconds < 120000)
-            {
-                Thread.Sleep(900);
-                if (paused || exiting) break;
-                var media = ReadMedia();
-                string mode;
-                bool ad = media.Ad || HasAdCaption(out mode);
-                if (!ad && media.State == "Playing" && media.Next)
-                {
-                    if (++clear >= 2) break;
-                    continue;
-                }
-                clear = 0;
-                if (!ad && !requestedPlay && media.Source != null && media.CanPlay &&
-                    media.State == "Paused" && watch.ElapsedMilliseconds < 8000)
-                {
-                    requestedPlay = true;
-                    Completed(media.Source.TryPlayAsync(), 1200);
-                }
-                if (!ad && watch.ElapsedMilliseconds > 3000 && ScanInterface() == null && uiBusy == 0) break;
-                if (!muted && ad && media.State == "Playing" && saved.HasValue && saved.Value > 0)
-                {
-                    var range = PlayerVolume();
-                    if (range == null || Math.Abs(range.Current.Value - saved.Value) > 0.001) continue;
-                    range.SetValue(0);
-                    muted = true;
-                    LogState("game mode: ad muted");
-                }
-            }
+            LogState("game mode: skip unavailable; player untouched");
+            return;
         }
-        finally
-        {
-            if (muted)
-            {
-                bool restored = false;
-                for (int i = 0; i < 5; i++)
-                {
-                    try
-                    {
-                        var range = PlayerVolume();
-                        if (range != null)
-                        {
-                            if (range.Current.Value == 0)
-                            {
-                                range.SetValue(saved.Value);
-                                Thread.Sleep(150);
-                                if (range.Current.Value == 0) continue;
-                            }
-                            LogState("game mode: mute ended");
-                            restored = true;
-                            break;
-                        }
-                    }
-                    catch { }
-                    Thread.Sleep(250);
-                }
-                if (!restored) Notify("Проверь громкость Spotify — не удалось вернуть звук.");
-            }
-        }
+        var request = current.Source.TrySkipNextAsync();
+        bool accepted = Completed(request, 1200) && request.GetResults();
+        LogState("game mode: session next accepted=" + accepted);
     }
 
     private void RestartSpotify(Detection hit)
@@ -753,7 +707,8 @@ internal sealed class SpotifySkipContext : ApplicationContext
         try
         {
             double? volume = null;
-            if (hit.Browser == IntPtr.Zero && (preserveVolume || ProtectGame()))
+            if (ProtectGame()) return;
+            if (hit.Browser == IntPtr.Zero && preserveVolume)
             {
                 volume = SyncVolume(null, 1800);
                 if (paused) return;
@@ -765,17 +720,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 }
                 LogState("volume saved " + volume.Value.ToString("P0"));
             }
-            if (hit.Browser == IntPtr.Zero && ProtectGame())
-            {
-                // Keep the restore step alive if the user exits from the tray during an ad.
-                var game = new Thread(new ThreadStart(delegate {
-                    try { HandleGameAd(volume); }
-                    catch (Exception e) { LogState("game mode error " + e.GetType().Name); }
-                }));
-                game.Start();
-                game.Join();
-                return;
-            }
+            if (paused || ProtectGame()) return;
             skippedCount++;
             SaveCounters();
             RefreshTooltip();
@@ -990,7 +935,6 @@ internal sealed class SpotifySkipContext : ApplicationContext
 
     protected override void ExitThreadCore()
     {
-        exiting = true;
         timer.Stop();
         tray.Visible = false;
         tray.Dispose();
