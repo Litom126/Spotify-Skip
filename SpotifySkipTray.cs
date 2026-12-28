@@ -14,9 +14,9 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyProduct("Spotify Skip")]
 [assembly: System.Reflection.AssemblyCompany("Litom")]
-[assembly: System.Reflection.AssemblyVersion("0.9.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("0.9.1.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("0.9.1 Beta")]
+[assembly: System.Reflection.AssemblyVersion("0.9.2.0")]
+[assembly: System.Reflection.AssemblyFileVersion("0.9.2.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("0.9.2 Beta")]
 
 internal sealed class SpotifySkipContext : ApplicationContext
 {
@@ -25,6 +25,8 @@ internal sealed class SpotifySkipContext : ApplicationContext
     private readonly ToolStripMenuItem pauseItem;
     private readonly System.Windows.Forms.Timer timer;
     private volatile bool paused;
+    private volatile bool protectAll;
+    private volatile bool exiting;
     private volatile bool preserveVolume;
     private int scanRunning;
     private int consecutiveAttempts;
@@ -155,6 +157,9 @@ internal sealed class SpotifySkipContext : ApplicationContext
             }
         };
         menu.Items.Add(volumeItem);
+        var protectItem = new ToolStripMenuItem("Без перезапуска во всех фоновых приложениях") { CheckOnClick = true };
+        protectItem.CheckedChanged += delegate { protectAll = protectItem.Checked; };
+        menu.Items.Add(protectItem);
         menu.Items.Add("Сохранить диагностику окон", null, delegate { SaveWindowDiagnostics(); });
         menu.Items.Add(pauseItem);
         menu.Items.Add("Выход", null, delegate { ExitThread(); });
@@ -641,13 +646,114 @@ internal sealed class SpotifySkipContext : ApplicationContext
         return task.Wait(timeout + 400) ? task.Result : null;
     }
 
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(IntPtr handle, out WindowRect rect);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WindowRect { public int Left, Top, Right, Bottom; }
+
+    private bool ProtectGame()
+    {
+        IntPtr active = GetForegroundWindow();
+        uint pid;
+        GetWindowThreadProcessId(active, out pid);
+        if (pid == 0) return true;
+        try
+        {
+            using (var app = Process.GetProcessById((int)pid))
+            {
+                if (app.ProcessName.Equals("Spotify", StringComparison.OrdinalIgnoreCase)) return false;
+                if (protectAll || app.ProcessName.Equals("cs2", StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            var bounds = Screen.FromHandle(active).Bounds;
+            WindowRect r;
+            return !GetWindowRect(active, out r) || (r.Left <= bounds.Left && r.Top <= bounds.Top &&
+                r.Right >= bounds.Right && r.Bottom >= bounds.Bottom);
+        }
+        catch { return true; }
+    }
+
+    // Never launch, activate or minimize a window in this path.
+    private void HandleGameAd(double? saved)
+    {
+        LogState("game mode: keep existing player");
+        IntPtr player = IntPtr.Zero;
+        foreach (var p in Process.GetProcessesByName("Spotify"))
+            using (p) { if (player == IntPtr.Zero) player = p.MainWindowHandle; }
+        if (player != IntPtr.Zero) SendAppCommand(player, AppCommandBrowserRefresh);
+        bool muted = false;
+        try
+        {
+            var watch = Stopwatch.StartNew();
+            int clear = 0;
+            bool requestedPlay = false;
+            while (!paused && !exiting && watch.ElapsedMilliseconds < 120000)
+            {
+                Thread.Sleep(900);
+                if (paused || exiting) break;
+                var media = ReadMedia();
+                string mode;
+                bool ad = media.Ad || HasAdCaption(out mode);
+                if (!ad && media.State == "Playing" && media.Next)
+                {
+                    if (++clear >= 2) break;
+                    continue;
+                }
+                clear = 0;
+                if (!ad && !requestedPlay && media.Source != null && media.CanPlay &&
+                    media.State == "Paused" && watch.ElapsedMilliseconds < 8000)
+                {
+                    requestedPlay = true;
+                    Completed(media.Source.TryPlayAsync(), 1200);
+                }
+                if (!ad && watch.ElapsedMilliseconds > 3000 && ScanInterface() == null && uiBusy == 0) break;
+                if (!muted && ad && media.State == "Playing" && saved.HasValue && saved.Value > 0)
+                {
+                    var range = PlayerVolume();
+                    if (range == null || Math.Abs(range.Current.Value - saved.Value) > 0.001) continue;
+                    range.SetValue(0);
+                    muted = true;
+                    LogState("game mode: ad muted");
+                }
+            }
+        }
+        finally
+        {
+            if (muted)
+            {
+                bool restored = false;
+                for (int i = 0; i < 5; i++)
+                {
+                    try
+                    {
+                        var range = PlayerVolume();
+                        if (range != null)
+                        {
+                            if (range.Current.Value == 0)
+                            {
+                                range.SetValue(saved.Value);
+                                Thread.Sleep(150);
+                                if (range.Current.Value == 0) continue;
+                            }
+                            LogState("game mode: mute ended");
+                            restored = true;
+                            break;
+                        }
+                    }
+                    catch { }
+                    Thread.Sleep(250);
+                }
+                if (!restored) Notify("Проверь громкость Spotify — не удалось вернуть звук.");
+            }
+        }
+    }
+
     private void RestartSpotify(Detection hit)
     {
         var startup = new CancellationTokenSource();
         try
         {
             double? volume = null;
-            if (hit.Browser == IntPtr.Zero && preserveVolume)
+            if (hit.Browser == IntPtr.Zero && (preserveVolume || ProtectGame()))
             {
                 volume = SyncVolume(null, 1800);
                 if (paused) return;
@@ -658,6 +764,17 @@ internal sealed class SpotifySkipContext : ApplicationContext
                     return;
                 }
                 LogState("volume saved " + volume.Value.ToString("P0"));
+            }
+            if (hit.Browser == IntPtr.Zero && ProtectGame())
+            {
+                // Keep the restore step alive if the user exits from the tray during an ad.
+                var game = new Thread(new ThreadStart(delegate {
+                    try { HandleGameAd(volume); }
+                    catch (Exception e) { LogState("game mode error " + e.GetType().Name); }
+                }));
+                game.Start();
+                game.Join();
+                return;
             }
             skippedCount++;
             SaveCounters();
@@ -873,6 +990,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
 
     protected override void ExitThreadCore()
     {
+        exiting = true;
         timer.Stop();
         tray.Visible = false;
         tray.Dispose();
