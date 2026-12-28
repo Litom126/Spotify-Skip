@@ -202,13 +202,6 @@ internal sealed class SpotifySkipContext : ApplicationContext
             }
             catch (COMException) { continue; }
             bool explicitAdMarker = HasExplicitAdMarker(labels);
-            // Some Spotify and Chromium based windows expose their hidden or minimized
-            // content only in UI Automation's raw tree, not its normal control tree.
-            if (!explicitAdMarker)
-            {
-                CollectRawNames(window, labels, 3000);
-                explicitAdMarker = HasExplicitAdMarker(labels);
-            }
             // Do not restart for Premium promos or ad-related copy elsewhere in the app.
             if (!explicitAdMarker) continue;
             bool premiumOffer = false;
@@ -232,39 +225,6 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 if (pattern.IsMatch(label.Trim())) return true;
         }
         return false;
-    }
-
-    private static void CollectRawNames(AutomationElement root, List<string> labels, int limit)
-    {
-        TreeWalker walker = TreeWalker.RawViewWalker;
-        Stack<AutomationElement> pending = new Stack<AutomationElement>();
-        try
-        {
-            AutomationElement child = walker.GetFirstChild(root);
-            if (child != null) pending.Push(child);
-        }
-        catch { return; }
-
-        int visited = 0;
-        while (pending.Count > 0 && visited < limit)
-        {
-            AutomationElement element = pending.Pop();
-            visited++;
-            try
-            {
-                string name = element.Current.Name;
-                if (!String.IsNullOrEmpty(name)) labels.Add(name);
-            }
-            catch { }
-            try
-            {
-                AutomationElement sibling = walker.GetNextSibling(element);
-                if (sibling != null) pending.Push(sibling);
-                AutomationElement child = walker.GetFirstChild(element);
-                if (child != null) pending.Push(child);
-            }
-            catch { }
-        }
     }
 
     private static bool IsBrowserProcess(string processName)
