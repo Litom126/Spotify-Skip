@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Automation;
@@ -41,6 +42,19 @@ internal sealed class SpotifySkipContext : ApplicationContext
     private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")]
     private static extern void keybd_event(byte virtualKey, byte scanCode, uint flags, UIntPtr extraInfo);
+    private delegate bool EnumWindowsCallback(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowsCallback callback, IntPtr lParam);
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int maxCount);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hWnd, StringBuilder className, int maxCount);
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
 
     private const uint WmAppCommand = 0x0319;
     private const uint WmKeyDown = 0x0100;
@@ -69,6 +83,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
         ContextMenuStrip menu = new ContextMenuStrip();
         menu.Items.Add(statusItem);
         menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Сохранить диагностику окон", null, delegate { SaveWindowDiagnostics(); });
         menu.Items.Add(pauseItem);
         menu.Items.Add("Выход", null, delegate { ExitThread(); });
 
@@ -225,6 +240,60 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 if (pattern.IsMatch(label.Trim())) return true;
         }
         return false;
+    }
+
+    private void SaveWindowDiagnostics()
+    {
+        ThreadPool.QueueUserWorkItem(delegate {
+            try
+            {
+                StringBuilder report = new StringBuilder();
+                report.AppendLine("Spotify Skip window diagnostics");
+                report.AppendLine("Time: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                report.AppendLine("This report lists window titles; inspect it before sharing.");
+                report.AppendLine();
+
+                int matches = 0;
+                EnumWindowsCallback callback = delegate(IntPtr hWnd, IntPtr lParam) {
+                    uint rawPid;
+                    GetWindowThreadProcessId(hWnd, out rawPid);
+                    int pid = unchecked((int)rawPid);
+                    string processName = "unknown";
+                    try
+                    {
+                        using (Process process = Process.GetProcessById(pid)) processName = process.ProcessName;
+                    }
+                    catch { }
+
+                    StringBuilder titleBuffer = new StringBuilder(1024);
+                    GetWindowText(hWnd, titleBuffer, titleBuffer.Capacity);
+                    string title = titleBuffer.ToString();
+                    bool spotifyProcess = String.Equals(processName, "Spotify", StringComparison.OrdinalIgnoreCase);
+                    bool spotifyBrowser = IsBrowserProcess(processName) && title.IndexOf("Spotify", StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (!spotifyProcess && !spotifyBrowser) return true;
+
+                    StringBuilder classBuffer = new StringBuilder(256);
+                    GetClassName(hWnd, classBuffer, classBuffer.Capacity);
+                    report.AppendLine("Process: " + processName + " | PID: " + pid);
+                    report.AppendLine("Window: 0x" + hWnd.ToInt64().ToString("X") + " | visible=" + IsWindowVisible(hWnd) + " | minimized=" + IsIconic(hWnd));
+                    report.AppendLine("Class: " + classBuffer.ToString());
+                    report.AppendLine("Title: " + (String.IsNullOrEmpty(title) ? "<empty>" : title));
+                    report.AppendLine();
+                    matches++;
+                    return true;
+                };
+                EnumWindows(callback, IntPtr.Zero);
+                GC.KeepAlive(callback);
+                if (matches == 0) report.AppendLine("No Spotify process window or Spotify-titled browser window was found.");
+
+                string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SpotifySkip");
+                Directory.CreateDirectory(folder);
+                string path = Path.Combine(folder, "window-diagnostics.txt");
+                File.WriteAllText(path, report.ToString(), Encoding.UTF8);
+                Notify("Отчёт окон сохранён в LocalAppData\\SpotifySkip\\window-diagnostics.txt");
+            }
+            catch { Notify("Не удалось сохранить диагностику окон."); }
+        });
     }
 
     private static bool IsBrowserProcess(string processName)
