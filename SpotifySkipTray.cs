@@ -14,9 +14,9 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyProduct("Spotify Skip")]
 [assembly: System.Reflection.AssemblyCompany("Litom")]
-[assembly: System.Reflection.AssemblyVersion("0.7.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("0.7.1.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("0.7.1 Beta")]
+[assembly: System.Reflection.AssemblyVersion("0.8.9.0")]
+[assembly: System.Reflection.AssemblyFileVersion("0.8.9.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("0.8.9 Beta")]
 
 internal sealed class SpotifySkipContext : ApplicationContext
 {
@@ -87,6 +87,13 @@ internal sealed class SpotifySkipContext : ApplicationContext
     private static extern bool PostMessage(IntPtr hWnd, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr ShellExecute(IntPtr owner, string verb, string file, string args, string directory, int show);
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindowAsync(IntPtr window, int show);
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr window);
+    private const int ShowMinNoActivate = 7;
     private delegate bool EnumWindowsCallback(IntPtr hWnd, IntPtr lParam);
     [DllImport("user32.dll")]
     private static extern bool EnumWindows(EnumWindowsCallback callback, IntPtr lParam);
@@ -488,8 +495,50 @@ internal sealed class SpotifySkipContext : ApplicationContext
                String.Equals(processName, "applicationframehost", StringComparison.OrdinalIgnoreCase);
     }
 
+    // Only handle the first player window created during this launch.
+    private static void WatchStartup(IntPtr previous, CancellationToken stop)
+    {
+        var watch = Stopwatch.StartNew();
+        while (!stop.IsCancellationRequested && watch.ElapsedMilliseconds < 12000)
+        {
+            try
+            {
+                IntPtr active = GetForegroundWindow();
+                uint pid;
+                GetWindowThreadProcessId(active, out pid);
+                bool playerActive = false;
+                IntPtr player = IntPtr.Zero;
+                foreach (Process process in Process.GetProcessesByName("Spotify"))
+                {
+                    using (process)
+                    {
+                        if (process.Id == pid) playerActive = true;
+                        IntPtr handle = process.MainWindowHandle;
+                        if (handle == IntPtr.Zero) continue;
+                        var name = new StringBuilder(128);
+                        GetClassName(handle, name, name.Capacity);
+                        if (name.ToString() == "Chrome_WidgetWin_1") player = handle;
+                    }
+                }
+                if (!playerActive && active != IntPtr.Zero) previous = active;
+                if (player != IntPtr.Zero)
+                {
+                    if (stop.IsCancellationRequested || IsIconic(player)) return;
+                    ShowWindowAsync(player, ShowMinNoActivate);
+                    if (previous != IntPtr.Zero && GetForegroundWindow() == player)
+                        SetForegroundWindow(previous);
+                    return;
+                }
+            }
+            catch (InvalidOperationException) { }
+            catch (System.ComponentModel.Win32Exception) { }
+            Thread.Sleep(100);
+        }
+    }
+
     private void RestartSpotify(Detection hit)
     {
+        var startup = new CancellationTokenSource();
         try
         {
             Notify("Обнаружено: " + hit.Reason + ". Обновляю Spotify.");
@@ -500,10 +549,14 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 return;
             }
             uint activePid;
-            GetWindowThreadProcessId(GetForegroundWindow(), out activePid);
+            IntPtr previous = GetForegroundWindow();
+            GetWindowThreadProcessId(previous, out activePid);
             bool background = true;
+            bool store = false;
             foreach (Process process in Process.GetProcessesByName("Spotify"))
             {
+                try { store |= process.MainModule.FileName.IndexOf(@"\WindowsApps\SpotifyAB.SpotifyMusic_", StringComparison.OrdinalIgnoreCase) >= 0; }
+                catch { }
                 try { if (process.Id == activePid) background = false; process.Kill(); process.WaitForExit(5000); }
                 catch { }
                 finally { process.Dispose(); }
@@ -513,10 +566,27 @@ internal sealed class SpotifySkipContext : ApplicationContext
             string programFiles = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Spotify", "Spotify.exe");
             string x86 = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Spotify", "Spotify.exe");
             string executable = File.Exists(local) ? local : (File.Exists(programFiles) ? programFiles : (File.Exists(x86) ? x86 : null));
-            Process.Start(new ProcessStartInfo(executable ?? "spotify:") {
-                UseShellExecute = true, WindowStyle = background ? ProcessWindowStyle.Minimized : ProcessWindowStyle.Normal
-            });
-            LogState("launch requested");
+            string alias = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Microsoft\WindowsApps\Spotify.exe");
+            if (background)
+            {
+                if (store || executable == null) executable = File.Exists(alias) ? alias : null;
+                var stop = startup.Token;
+                ThreadPool.QueueUserWorkItem(delegate { WatchStartup(previous, stop); });
+                long result = executable == null ? 0 :
+                    ShellExecute(IntPtr.Zero, "open", executable, "--minimized", null, ShowMinNoActivate).ToInt64();
+                if (result <= 32)
+                {
+                    LogState("background launch via protocol");
+                    if (ShellExecute(IntPtr.Zero, "open", "spotify:", null, null, ShowMinNoActivate).ToInt64() <= 32)
+                        throw new InvalidOperationException("Spotify launch failed");
+                }
+                else LogState("background launch requested");
+            }
+            else
+            {
+                Process.Start(new ProcessStartInfo(executable ?? "spotify:") { UseShellExecute = true });
+                LogState("foreground launch requested");
+            }
             WaitForPlayback(false, IntPtr.Zero);
         }
         catch (Exception e)
@@ -525,6 +595,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
             try { tray.BalloonTipText = "Не удалось перезапустить Spotify. Откройте его вручную."; tray.ShowBalloonTip(3000); }
             catch { }
         }
+        finally { startup.Cancel(); startup.Dispose(); }
     }
 
     private static void ReloadBrowserWindow(IntPtr hWnd)
@@ -553,7 +624,9 @@ internal sealed class SpotifySkipContext : ApplicationContext
                     {
                         if (!media.Ad)
                         {
-                            LogState("playback confirmed");
+                            string mode;
+                            HasAdCaption(out mode);
+                            LogState("playback confirmed " + mode);
                             Notify("Windows подтверждает воспроизведение в Spotify.");
                             return;
                         }
