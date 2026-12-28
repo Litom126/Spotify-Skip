@@ -16,10 +16,9 @@ if not exist "%FW%\WPF\UIAutomationClient.dll" set "FW=%WINDIR%\Microsoft.NET\Fr
 set "OUT=%TEMP%\SpotifySkip-source"
 if not exist "%OUT%" mkdir "%OUT%"
 
-"%CSC%" /nologo /target:winexe /platform:x64 /optimize+ /out:"%OUT%\SpotifySkip.exe" /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:"%FW%\WPF\UIAutomationClient.dll" /r:"%FW%\WPF\UIAutomationTypes.dll" /r:"%FW%\WPF\WindowsBase.dll" SpotifySkipTray.cs
+"%CSC%" /nologo /target:winexe /platform:x64 /win32icon:SpotifySkip.ico /optimize+ /out:"%OUT%\SpotifySkip.exe" /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:"%FW%\WPF\UIAutomationClient.dll" /r:"%FW%\WPF\UIAutomationTypes.dll" /r:"%FW%\WPF\WindowsBase.dll" SpotifySkipTray.cs
 if errorlevel 1 (
   pause
   exit /b 1
 )
 start "" "%OUT%\SpotifySkip.exe"
-

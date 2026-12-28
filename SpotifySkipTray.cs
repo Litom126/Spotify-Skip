@@ -73,7 +73,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
         menu.Items.Add("Выход", null, delegate { ExitThread(); });
 
         tray = new NotifyIcon();
-        tray.Icon = MakeIcon();
+        tray.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         tray.Text = BuildTooltip();
         tray.ContextMenuStrip = menu;
         tray.Visible = true;
@@ -83,24 +83,6 @@ internal sealed class SpotifySkipContext : ApplicationContext
         timer.Interval = 3000;
         timer.Tick += delegate { StartScan(); };
         timer.Start();
-    }
-
-    private static Icon MakeIcon()
-    {
-        using (Bitmap bitmap = new Bitmap(32, 32))
-        using (Graphics g = Graphics.FromImage(bitmap))
-        using (Brush green = new SolidBrush(Color.FromArgb(30, 215, 96)))
-        using (Pen white = new Pen(Color.White, 2.2f))
-        {
-            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            g.FillEllipse(green, 1, 1, 30, 30);
-            g.DrawArc(white, 7, 9, 18, 10, 205, 125);
-            white.Width = 1.8f;
-            g.DrawArc(white, 9, 15, 14, 8, 205, 125);
-            white.Width = 1.5f;
-            g.DrawArc(white, 11, 21, 10, 5, 205, 125);
-            return Icon.FromHandle(bitmap.GetHicon());
-        }
     }
 
     private void StartScan()
@@ -219,12 +201,13 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 }
             }
             catch (COMException) { continue; }
-            bool explicitAdMarker = false;
-            foreach (string label in labels)
+            bool explicitAdMarker = HasExplicitAdMarker(labels);
+            // Some Spotify and Chromium based windows expose their hidden or minimized
+            // content only in UI Automation's raw tree, not its normal control tree.
+            if (!explicitAdMarker)
             {
-                foreach (Regex pattern in AdMarkerPatterns)
-                    if (pattern.IsMatch(label.Trim())) { explicitAdMarker = true; break; }
-                if (explicitAdMarker) break;
+                CollectRawNames(window, labels, 3000);
+                explicitAdMarker = HasExplicitAdMarker(labels);
             }
             // Do not restart for Premium promos or ad-related copy elsewhere in the app.
             if (!explicitAdMarker) continue;
@@ -239,6 +222,49 @@ internal sealed class SpotifySkipContext : ApplicationContext
             return premiumOffer ? "реклама Premium" : "реклама";
         }
         return null;
+    }
+
+    private static bool HasExplicitAdMarker(List<string> labels)
+    {
+        foreach (string label in labels)
+        {
+            foreach (Regex pattern in AdMarkerPatterns)
+                if (pattern.IsMatch(label.Trim())) return true;
+        }
+        return false;
+    }
+
+    private static void CollectRawNames(AutomationElement root, List<string> labels, int limit)
+    {
+        TreeWalker walker = TreeWalker.RawViewWalker;
+        Stack<AutomationElement> pending = new Stack<AutomationElement>();
+        try
+        {
+            AutomationElement child = walker.GetFirstChild(root);
+            if (child != null) pending.Push(child);
+        }
+        catch { return; }
+
+        int visited = 0;
+        while (pending.Count > 0 && visited < limit)
+        {
+            AutomationElement element = pending.Pop();
+            visited++;
+            try
+            {
+                string name = element.Current.Name;
+                if (!String.IsNullOrEmpty(name)) labels.Add(name);
+            }
+            catch { }
+            try
+            {
+                AutomationElement sibling = walker.GetNextSibling(element);
+                if (sibling != null) pending.Push(sibling);
+                AutomationElement child = walker.GetFirstChild(element);
+                if (child != null) pending.Push(child);
+            }
+            catch { }
+        }
     }
 
     private static bool IsBrowserProcess(string processName)
@@ -452,4 +478,3 @@ internal sealed class SpotifySkipContext : ApplicationContext
         Application.Run(new SpotifySkipContext());
     }
 }
-
