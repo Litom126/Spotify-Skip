@@ -288,9 +288,9 @@ internal sealed class SpotifySkipContext : ApplicationContext
 
                 string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SpotifySkip");
                 Directory.CreateDirectory(folder);
-                string path = Path.Combine(folder, "window-diagnostics.txt");
+                string path = Path.Combine(folder, "window-diagnostics-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".txt");
                 File.WriteAllText(path, report.ToString(), Encoding.UTF8);
-                Notify("Отчёт окон сохранён в LocalAppData\\SpotifySkip\\window-diagnostics.txt");
+                Notify("Отчёт окон сохранён в папке LocalAppData\\SpotifySkip.");
             }
             catch { Notify("Не удалось сохранить диагностику окон."); }
         });
