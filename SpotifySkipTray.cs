@@ -14,9 +14,9 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyProduct("Spotify Skip")]
 [assembly: System.Reflection.AssemblyCompany("Litom")]
-[assembly: System.Reflection.AssemblyVersion("0.41.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("0.41.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("0.41")]
+[assembly: System.Reflection.AssemblyVersion("0.7.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("0.7.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("0.7.0 Beta")]
 
 internal sealed class SpotifySkipContext : ApplicationContext
 {
@@ -275,7 +275,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
 
     private string BuildTooltip()
     {
-        string tooltip = "Spotify Skip by Litom | скипов: " + skippedCount;
+        string tooltip = "Spotify Skip by Litom | v" + Application.ProductVersion + " | скипов: " + skippedCount;
         if (tooltip.Length > 63) tooltip = tooltip.Substring(0, 63);
         return tooltip;
     }
