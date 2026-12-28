@@ -12,6 +12,12 @@ using System.Threading;
 using System.Windows.Automation;
 using System.Windows.Forms;
 
+[assembly: System.Reflection.AssemblyProduct("Spotify Skip")]
+[assembly: System.Reflection.AssemblyCompany("Litom")]
+[assembly: System.Reflection.AssemblyVersion("0.41.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("0.41.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("0.41")]
+
 internal sealed class SpotifySkipContext : ApplicationContext
 {
     private readonly NotifyIcon tray;
@@ -82,6 +88,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
         };
 
         ContextMenuStrip menu = new ContextMenuStrip();
+        menu.Items.Add(new ToolStripMenuItem("Spotify Skip v" + Application.ProductVersion + " by Litom") { Enabled = false });
         menu.Items.Add(statusItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Сохранить диагностику окон", null, delegate { SaveWindowDiagnostics(); });
@@ -369,7 +376,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
             try
             {
                 StringBuilder report = new StringBuilder();
-                report.AppendLine("Spotify Skip window diagnostics");
+                report.AppendLine("Spotify Skip v" + Application.ProductVersion + " window diagnostics");
                 report.AppendLine("Time: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
                 report.AppendLine("This report lists window titles; inspect it before sharing.");
                 report.AppendLine();
