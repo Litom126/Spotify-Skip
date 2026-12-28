@@ -1,4 +1,6 @@
 using System;
+using Windows.Media.Control;
+using Session = Windows.Media.Control.GlobalSystemMediaTransportControlsSession;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -16,7 +18,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
     private readonly ToolStripMenuItem statusItem;
     private readonly ToolStripMenuItem pauseItem;
     private readonly System.Windows.Forms.Timer timer;
-    private bool paused;
+    private volatile bool paused;
     private int scanRunning;
     private bool adWasVisible;
     private DateTime nextRestart = DateTime.MinValue;
@@ -40,8 +42,6 @@ internal sealed class SpotifySkipContext : ApplicationContext
     private static extern bool PostMessage(IntPtr hWnd, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")]
-    private static extern void keybd_event(byte virtualKey, byte scanCode, uint flags, UIntPtr extraInfo);
     private delegate bool EnumWindowsCallback(IntPtr hWnd, IntPtr lParam);
     [DllImport("user32.dll")]
     private static extern bool EnumWindows(EnumWindowsCallback callback, IntPtr lParam);
@@ -62,8 +62,6 @@ internal sealed class SpotifySkipContext : ApplicationContext
     private const uint SmtoAbortIfHung = 0x0002;
     private const int AppCommandBrowserRefresh = 3;
     private const int AppCommandMediaPlay = 46;
-    private const byte VkMediaPlayPause = 0xB3;
-    private const uint KeyeventfKeyup = 0x0002;
     private const int VkF5 = 0x74;
 
     private enum PlaybackResult { Unavailable, AlreadyPlaying, Started }
@@ -91,6 +89,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
         tray.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         tray.Text = BuildTooltip();
         tray.ContextMenuStrip = menu;
+        IntPtr menuHandle = menu.Handle;
         tray.Visible = true;
         tray.DoubleClick += delegate { pauseItem.Checked = !pauseItem.Checked; };
 
@@ -106,7 +105,20 @@ internal sealed class SpotifySkipContext : ApplicationContext
         ThreadPool.QueueUserWorkItem(delegate {
             try
             {
-                string reason = FindAdText();
+                Media media = ReadMedia();
+                var menu = tray.ContextMenuStrip;
+                if (menu.IsHandleCreated) menu.BeginInvoke(new MethodInvoker(delegate {
+                    if (!paused) statusItem.Text = "Spotify · " + media.State + (media.Ad ? " · метка рекламы" : "");
+                }));
+                string reason;
+                if (media.Ad && media.State == "Playing" && HasDesktop())
+                {
+                    detectionIsBrowser = false;
+                    detectionWindow = IntPtr.Zero;
+                    reason = "реклама (медиасессия Windows)";
+                }
+                else reason = FindAdText();
+                if (paused) return;
                 if (reason == null) adWasVisible = false;
                 else if (!adWasVisible && DateTime.UtcNow >= nextRestart)
                 {
@@ -121,6 +133,76 @@ internal sealed class SpotifySkipContext : ApplicationContext
             catch { }
             finally { Interlocked.Exchange(ref scanRunning, 0); }
         });
+    }
+
+    private sealed class Media
+    {
+        public Session Source;
+        public string State = "нет сессии Spotify";
+        public bool Ad;
+        public bool HasArtist;
+        public bool Next;
+        public bool CanPlay;
+    }
+
+    private static GlobalSystemMediaTransportControlsSessionManager manager;
+
+    private static Media ReadMedia()
+    {
+        try { return QueryMedia(); }
+        catch (Exception e)
+        {
+            manager = null;
+            return new Media { State = e.GetType().Name };
+        }
+    }
+
+    private static bool Completed(Windows.Foundation.IAsyncInfo op, int timeout)
+    {
+        var watch = Stopwatch.StartNew();
+        while (op.Status == Windows.Foundation.AsyncStatus.Started && watch.ElapsedMilliseconds < timeout)
+            Thread.Sleep(20);
+        return op.Status == Windows.Foundation.AsyncStatus.Completed;
+    }
+
+    private static Media QueryMedia()
+    {
+        var current = manager;
+        if (current == null)
+        {
+            var request = GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
+            if (!Completed(request, 1200)) return new Media { State = "таймаут Windows" };
+            manager = current = request.GetResults();
+        }
+        foreach (Session session in current.GetSessions())
+        {
+            if (!Regex.IsMatch(session.SourceAppUserModelId, @"^(Spotify(?:\.exe)?|SpotifyAB\.SpotifyMusic_[\w]+!Spotify)$", RegexOptions.IgnoreCase)) continue;
+            var info = session.GetPlaybackInfo();
+            var result = new Media { Source = session, State = info.PlaybackStatus.ToString(),
+                Next = info.Controls.IsNextEnabled, CanPlay = info.Controls.IsPlayEnabled };
+            var request = session.TryGetMediaPropertiesAsync();
+            if (Completed(request, 900) && request.GetResults() != null)
+            {
+                var p = request.GetResults();
+                result.HasArtist = !String.IsNullOrWhiteSpace(p.Artist);
+                result.Ad = HasExplicitAdMarker(new List<string> { p.Title ?? "", p.Subtitle ?? "" })
+                    && (!result.HasArtist || String.Equals(p.Artist, "Spotify", StringComparison.OrdinalIgnoreCase) || !result.Next);
+            }
+            return result;
+        }
+        return new Media();
+    }
+
+    private static bool HasDesktop()
+    {
+        var processes = Process.GetProcessesByName("Spotify");
+        foreach (var process in processes) process.Dispose();
+        return processes.Length > 0;
+    }
+
+    private static bool SpotifyPage(string title)
+    {
+        return Regex.IsMatch(title, @"^(Spotify(?: Free| Premium| Web Player)?(?:\s+[-–—|:].*)?|.+\s+[-–—|]\s+Spotify(?:\s+[-–—].*)?)$", RegexOptions.IgnoreCase);
     }
 
     private void LoadCounters()
@@ -197,25 +279,30 @@ internal sealed class SpotifySkipContext : ApplicationContext
             bool isSpotifyProcess = String.Equals(processName, "Spotify", StringComparison.OrdinalIgnoreCase);
             bool isBrowserProcess = IsBrowserProcess(processName);
             if (!isSpotifyProcess && !isBrowserProcess) continue;
-            if (!isSpotifyProcess && windowName.IndexOf("Spotify", StringComparison.OrdinalIgnoreCase) < 0) continue;
+            if (!isSpotifyProcess && !SpotifyPage(windowName)) continue;
 
             List<string> labels = new List<string>();
             try
             {
                 string title = window.Current.Name;
                 if (!String.IsNullOrEmpty(title)) labels.Add(title);
-                AutomationElementCollection descendants = window.FindAll(TreeScope.Descendants, Condition.TrueCondition);
+                CacheRequest names = new CacheRequest();
+                names.Add(AutomationElement.NameProperty);
+                names.AutomationElementMode = AutomationElementMode.None;
+                AutomationElementCollection descendants;
+                using (names.Activate())
+                    descendants = window.FindAll(TreeScope.Descendants, Condition.TrueCondition);
                 for (int j = 0; j < descendants.Count; j++)
                 {
                     try
                     {
-                        string name = descendants[j].Current.Name;
+                        string name = descendants[j].Cached.Name;
                         if (!String.IsNullOrEmpty(name)) labels.Add(name);
                     }
                     catch { }
                 }
             }
-            catch (COMException) { continue; }
+            catch (COMException) { }
             bool explicitAdMarker = HasExplicitAdMarker(labels);
             // Do not restart for Premium promos or ad-related copy elsewhere in the app.
             if (!explicitAdMarker) continue;
@@ -253,6 +340,8 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 report.AppendLine("This report lists window titles; inspect it before sharing.");
                 report.AppendLine();
 
+                Media media = ReadMedia();
+                report.AppendLine("Spotify SMTC: " + media.State + " | ad=" + media.Ad + " | artist=" + media.HasArtist + " | next=" + media.Next + " | play=" + media.CanPlay);
                 int matches = 0;
                 EnumWindowsCallback callback = delegate(IntPtr hWnd, IntPtr lParam) {
                     uint rawPid;
@@ -269,13 +358,14 @@ internal sealed class SpotifySkipContext : ApplicationContext
                     GetWindowText(hWnd, titleBuffer, titleBuffer.Capacity);
                     string title = titleBuffer.ToString();
                     bool spotifyProcess = String.Equals(processName, "Spotify", StringComparison.OrdinalIgnoreCase);
-                    bool spotifyBrowser = IsBrowserProcess(processName) && title.IndexOf("Spotify", StringComparison.OrdinalIgnoreCase) >= 0;
+                    bool spotifyBrowser = IsBrowserProcess(processName) && SpotifyPage(title);
                     if (!spotifyProcess && !spotifyBrowser) return true;
 
                     StringBuilder classBuffer = new StringBuilder(256);
                     GetClassName(hWnd, classBuffer, classBuffer.Capacity);
                     report.AppendLine("Process: " + processName + " | PID: " + pid);
                     report.AppendLine("Window: 0x" + hWnd.ToInt64().ToString("X") + " | visible=" + IsWindowVisible(hWnd) + " | minimized=" + IsIconic(hWnd));
+                    report.AppendLine("Foreground: " + (GetForegroundWindow() == hWnd));
                     report.AppendLine("Class: " + classBuffer.ToString());
                     report.AppendLine("Title: " + (String.IsNullOrEmpty(title) ? "<empty>" : title));
                     report.AppendLine();
@@ -327,9 +417,12 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 WaitForPlayback(true, detectionWindow);
                 return;
             }
+            uint activePid;
+            GetWindowThreadProcessId(GetForegroundWindow(), out activePid);
+            bool background = true;
             foreach (Process process in Process.GetProcessesByName("Spotify"))
             {
-                try { process.Kill(); process.WaitForExit(5000); }
+                try { if (process.Id == activePid) background = false; process.Kill(); process.WaitForExit(5000); }
                 catch { }
                 finally { process.Dispose(); }
             }
@@ -338,8 +431,9 @@ internal sealed class SpotifySkipContext : ApplicationContext
             string programFiles = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Spotify", "Spotify.exe");
             string x86 = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Spotify", "Spotify.exe");
             string executable = File.Exists(local) ? local : (File.Exists(programFiles) ? programFiles : (File.Exists(x86) ? x86 : null));
-            if (executable != null) Process.Start(executable);
-            else Process.Start(new ProcessStartInfo("spotify:") { UseShellExecute = true });
+            Process.Start(new ProcessStartInfo(executable ?? "spotify:") {
+                UseShellExecute = true, WindowStyle = background ? ProcessWindowStyle.Minimized : ProcessWindowStyle.Normal
+            });
             WaitForPlayback(false, IntPtr.Zero);
         }
         catch
@@ -360,57 +454,49 @@ internal sealed class SpotifySkipContext : ApplicationContext
 
     private void WaitForPlayback(bool browser, IntPtr browserWindow)
     {
-        DateTime started = DateTime.UtcNow;
-        DateTime deadline = DateTime.UtcNow.AddSeconds(45);
-        bool mediaCommandTried = false;
-        while (DateTime.UtcNow < deadline)
+        DateTime deadline = DateTime.UtcNow.AddSeconds(40);
+        bool sent = false;
+        bool invoked = false;
+        Thread.Sleep(2500);
+        while (!paused && DateTime.UtcNow < deadline)
         {
             try
             {
-                AutomationElement window = null;
-                if (browser && browserWindow != IntPtr.Zero)
+                Media media = browser ? new Media() : ReadMedia();
+                if (media.Source != null)
                 {
-                    try { window = AutomationElement.FromHandle(browserWindow); }
-                    catch { }
-                }
-                if (window == null) window = FindSpotifyWindow(browser);
-                if (window != null)
-                {
-                    PlaybackResult state = TryResumePlayback(window);
-                    if (state == PlaybackResult.AlreadyPlaying)
+                    if (media.State == "Playing")
                     {
-                        Notify("Spotify уже воспроизводит музыку.");
-                        return;
-                    }
-                    if (state == PlaybackResult.Started)
-                    {
-                        Notify("Нажал Play через интерфейс Spotify.");
-                        return;
-                    }
-                    // Foreground Spotify can receive a direct Play command. In the background,
-                    // use the Windows media key so the current media session can resume without focus.
-                    if (!mediaCommandTried && DateTime.UtcNow >= started.AddSeconds(8))
-                    {
-                        mediaCommandTried = true;
-                        IntPtr hWnd = new IntPtr(window.Current.NativeWindowHandle);
-                        bool spotifyIsForeground = GetForegroundWindow() == hWnd;
-                        if (spotifyIsForeground && SendAppCommand(hWnd, AppCommandMediaPlay))
+                        if (!media.Ad)
                         {
-                            Notify("Play-команда отправлена окну Spotify.");
+                            Notify("Windows подтверждает воспроизведение в Spotify.");
                             return;
                         }
-                        if (!spotifyIsForeground && SendGlobalMediaPlayPause())
-                        {
-                            Notify("Отправлена системная команда Play/Pause для фонового Spotify.");
-                            return;
-                        }
+                        continue;
+                    }
+                    if (!sent && media.CanPlay && (media.State == "Paused" || media.State == "Stopped"))
+                    {
+                        var play = media.Source.TryPlayAsync();
+                        sent = Completed(play, 1500) && play.GetResults();
+                        if (sent) continue;
                     }
                 }
+                AutomationElement window = browser ? AutomationElement.FromHandle(browserWindow) : FindSpotifyWindow(false);
+                if (window == null || (browser && !SpotifyPage(window.Current.Name))) continue;
+                PlaybackResult state = TryResumePlayback(window, !invoked && !sent);
+                if (state == PlaybackResult.AlreadyPlaying && media.Source == null)
+                {
+                    Notify("В плеере появилась кнопка «Пауза».");
+                    return;
+                }
+                if (state == PlaybackResult.Started) invoked = true;
+                if (!sent && !invoked && !browser && media.Source == null)
+                    sent = SendAppCommand(new IntPtr(window.Current.NativeWindowHandle), AppCommandMediaPlay);
             }
             catch { }
-            Thread.Sleep(1000);
+            finally { Thread.Sleep(1000); }
         }
-        Notify("Не удалось найти кнопку Play или отправить команду Spotify.");
+        if (!paused) Notify(sent || invoked ? "Play отправлен, воспроизведение не подтверждено." : "Не удалось подтвердить запуск Spotify.");
     }
 
     private AutomationElement FindSpotifyWindow(bool browser)
@@ -426,7 +512,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 using (Process process = Process.GetProcessById(pid)) name = process.ProcessName;
                 bool target = browser ? IsBrowserProcess(name) : String.Equals(name, "Spotify", StringComparison.OrdinalIgnoreCase);
                 if (!target) continue;
-                if (browser && window.Current.Name.IndexOf("Spotify", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                if (browser && !SpotifyPage(window.Current.Name)) continue;
                 return window;
             }
             catch { }
@@ -434,7 +520,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
         return null;
     }
 
-    private static PlaybackResult TryResumePlayback(AutomationElement window)
+    private static PlaybackResult TryResumePlayback(AutomationElement window, bool allowPlay)
     {
         AutomationElementCollection buttons = window.FindAll(
             TreeScope.Descendants,
@@ -445,17 +531,16 @@ internal sealed class SpotifySkipContext : ApplicationContext
             try
             {
                 string name = buttons[i].Current.Name ?? "";
-                if (!buttons[i].Current.IsEnabled || buttons[i].Current.IsOffscreen) continue;
-                if (Regex.IsMatch(name, @"^(pause|пауза)", RegexOptions.IgnoreCase)) return PlaybackResult.AlreadyPlaying;
-                if (Regex.IsMatch(name, @"^(play|воспроизвести)", RegexOptions.IgnoreCase))
+                if (!buttons[i].Current.IsEnabled) continue;
+                if (Regex.IsMatch(name, @"^(pause|пауза)(?:\s*\(.*\))?$", RegexOptions.IgnoreCase)) return PlaybackResult.AlreadyPlaying;
+                if (Regex.IsMatch(name, @"^(play|воспроизвести|продолжить)(?:\s*\(.*\))?$", RegexOptions.IgnoreCase))
                 {
                     playButton = buttons[i];
-                    break;
                 }
             }
             catch { }
         }
-        if (playButton == null) return PlaybackResult.Unavailable;
+        if (!allowPlay || playButton == null) return PlaybackResult.Unavailable;
         try
         {
             ((InvokePattern)playButton.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
@@ -481,13 +566,6 @@ internal sealed class SpotifySkipContext : ApplicationContext
         IntPtr result;
         IntPtr sent = SendMessageTimeout(hWnd, WmAppCommand, hWnd, (IntPtr)(command << 16), SmtoAbortIfHung, 1500, out result);
         return sent != IntPtr.Zero;
-    }
-
-    private static bool SendGlobalMediaPlayPause()
-    {
-        keybd_event(VkMediaPlayPause, 0, 0, UIntPtr.Zero);
-        keybd_event(VkMediaPlayPause, 0, KeyeventfKeyup, UIntPtr.Zero);
-        return true;
     }
 
     protected override void ExitThreadCore()
