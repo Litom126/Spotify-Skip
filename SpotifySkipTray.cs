@@ -29,8 +29,11 @@ internal sealed class SpotifySkipContext : ApplicationContext
 
     private static readonly Regex[] AdMarkerPatterns = new Regex[] {
         new Regex(@"^\s*(?:ad|advertisement)(?:\s+\d+\s+(?:of|/)\s+\d+)?\s*$", RegexOptions.IgnoreCase),
-        new Regex(@"^\s*(?:реклама|объявление)(?:\s+\d+\s+из\s+\d+)?\s*$", RegexOptions.IgnoreCase)
+        new Regex(@"^\s*(?:реклама|объявление|оголошення)(?:\s+\d+\s*(?:из|із|з|/)\s*\d+)?\s*$", RegexOptions.IgnoreCase)
     };
+    private static readonly Regex PlayerPromo = new Regex(
+        @"^\s*(?:слухайте музику без реклами|слушайте музыку без рекламы|listen to music,? ad-free|listen to music without ads)[.!]?\s*$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex[] PremiumOfferPatterns = new Regex[] {
         new Regex(@"^\s*(?:try|get|upgrade to|go to|switch to)\s+(?:spotify\s+)?premium(?:\b.*)?$", RegexOptions.IgnoreCase),
         new Regex(@"^\s*(?:купить|перейти на|попробовать|оформить|подключить)\s+(?:spotify\s+)?(?:premium|премиум)(?:\b.*)?$", RegexOptions.IgnoreCase)
@@ -115,7 +118,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 {
                     detectionIsBrowser = false;
                     detectionWindow = IntPtr.Zero;
-                    reason = "реклама (медиасессия Windows)";
+                    reason = media.WindowAd ? "реклама (заголовок Spotify)" : "реклама (медиасессия Windows)";
                 }
                 else reason = FindAdText();
                 if (paused) return;
@@ -140,6 +143,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
         public Session Source;
         public string State = "нет сессии Spotify";
         public bool Ad;
+        public bool WindowAd;
         public bool HasArtist;
         public bool Next;
         public bool CanPlay;
@@ -180,17 +184,47 @@ internal sealed class SpotifySkipContext : ApplicationContext
             var info = session.GetPlaybackInfo();
             var result = new Media { Source = session, State = info.PlaybackStatus.ToString(),
                 Next = info.Controls.IsNextEnabled, CanPlay = info.Controls.IsPlayEnabled };
-            var request = session.TryGetMediaPropertiesAsync();
-            if (Completed(request, 900) && request.GetResults() != null)
+            // Read the actual player caption even if Chromium no longer exposes its controls.
+            if (result.State == "Playing" && !result.Next)
             {
-                var p = request.GetResults();
+                result.WindowAd = HasAdCaption();
+                result.Ad = result.WindowAd;
+                if (result.WindowAd) return result;
+            }
+            var request = session.TryGetMediaPropertiesAsync();
+            var p = Completed(request, 900) ? request.GetResults() : null;
+            if (p != null)
+            {
                 result.HasArtist = !String.IsNullOrWhiteSpace(p.Artist);
-                result.Ad = HasExplicitAdMarker(new List<string> { p.Title ?? "", p.Subtitle ?? "" })
+                result.Ad |= HasExplicitAdMarker(new List<string> { p.Title ?? "", p.Subtitle ?? "" })
                     && (!result.HasArtist || String.Equals(p.Artist, "Spotify", StringComparison.OrdinalIgnoreCase) || !result.Next);
+                if (!result.Next && PlayerPromo.IsMatch(p.Title ?? "")) result.Ad = true;
             }
             return result;
         }
         return new Media();
+    }
+
+    private static bool HasAdCaption()
+    {
+        var ids = new HashSet<int>();
+        foreach (var process in Process.GetProcessesByName("Spotify"))
+            using (process) ids.Add(process.Id);
+        bool found = false;
+        EnumWindows(delegate(IntPtr handle, IntPtr unused) {
+            uint pid;
+            GetWindowThreadProcessId(handle, out pid);
+            if (!ids.Contains((int)pid)) return true;
+            var buffer = new StringBuilder(512);
+            GetClassName(handle, buffer, buffer.Capacity);
+            if (buffer.ToString() != "Chrome_WidgetWin_1") return true;
+            buffer.Clear();
+            GetWindowText(handle, buffer, buffer.Capacity);
+            string caption = buffer.ToString();
+            found = PlayerPromo.IsMatch(caption) || HasExplicitAdMarker(new List<string> { caption });
+            return !found;
+        }, IntPtr.Zero);
+        return found;
     }
 
     private static bool HasDesktop()
@@ -341,7 +375,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 report.AppendLine();
 
                 Media media = ReadMedia();
-                report.AppendLine("Spotify SMTC: " + media.State + " | ad=" + media.Ad + " | artist=" + media.HasArtist + " | next=" + media.Next + " | play=" + media.CanPlay);
+                report.AppendLine("Spotify SMTC: " + media.State + " | ad=" + media.Ad + " | captionAd=" + media.WindowAd + " | artist=" + media.HasArtist + " | next=" + media.Next + " | play=" + media.CanPlay);
                 int matches = 0;
                 EnumWindowsCallback callback = delegate(IntPtr hWnd, IntPtr lParam) {
                     uint rawPid;
