@@ -14,9 +14,9 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyProduct("Spotify Skip")]
 [assembly: System.Reflection.AssemblyCompany("Litom")]
-[assembly: System.Reflection.AssemblyVersion("0.9.3.0")]
-[assembly: System.Reflection.AssemblyFileVersion("0.9.3.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("0.9.3 Beta")]
+[assembly: System.Reflection.AssemblyVersion("0.9.4.0")]
+[assembly: System.Reflection.AssemblyFileVersion("0.9.4.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("0.9.4 Beta")]
 
 internal sealed class SpotifySkipContext : ApplicationContext
 {
@@ -124,6 +124,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
     {
         counterFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SpotifySkip", "test-counters.txt");
         LoadCounters();
+        LoadMixerState();
         statusItem = new ToolStripMenuItem("Статус: ищу Spotify") { Enabled = false };
         pauseItem = new ToolStripMenuItem("Приостановить") { CheckOnClick = true };
         pauseItem.CheckedChanged += delegate {
@@ -185,6 +186,9 @@ internal sealed class SpotifySkipContext : ApplicationContext
             {
                 string mode;
                 bool caption = HasAdCaption(out mode);
+                if (pendingVolume.HasValue && mode == "foreground" &&
+                    SyncVolume(pendingVolume, 2000, false, true).HasValue)
+                    RestoreMixer();
                 Media media = ReadMedia(false);
                 bool captionConfirmed = caption && (media.State == "Playing" ||
                     (media.Source == null && previousCaption));
@@ -212,8 +216,10 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 {
                     if (ProtectGame())
                     {
-                        nextRestart = DateTime.UtcNow.AddSeconds(12);
-                        if (hit.Browser == IntPtr.Zero) HandleGameAd();
+                        if (hit.Browser != IntPtr.Zero) return;
+                        nextRestart = DateTime.UtcNow.AddSeconds(45);
+                        if (protectAll || media.Next) HandleGameAd();
+                        else RestartSpotify(hit, true);
                         return;
                     }
                     consecutiveAttempts++;
@@ -615,7 +621,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
         return null;
     }
 
-    private double? SyncVolume(double? target, int timeout, bool background = false)
+    private double? SyncVolume(double? target, int timeout, bool background = false, bool ceilingOnly = false)
     {
         var clock = Stopwatch.StartNew();
         var task = System.Threading.Tasks.Task.Factory.StartNew<double?>(delegate {
@@ -630,6 +636,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
                         if (!target.HasValue && value >= 0 && value <= 1) return value;
                         if (target.HasValue && !paused && clock.ElapsedMilliseconds < timeout)
                         {
+                            if (ceilingOnly && value >= 0 && value <= target.Value + 0.001) return value;
                             if (background)
                             {
                                 string mode;
@@ -640,8 +647,9 @@ internal sealed class SpotifySkipContext : ApplicationContext
                                     continue;
                                 }
                             }
+                            if (paused || clock.ElapsedMilliseconds >= timeout) return null;
                             if (Math.Abs(value - target.Value) > 0.001) range.SetValue(target.Value);
-                            Thread.Sleep(300);
+                            Thread.Sleep(350);
                             var check = PlayerVolume();
                             if (check != null && Math.Abs(check.Current.Value - target.Value) <= 0.001)
                                 return target;
@@ -649,7 +657,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
                     }
                 }
                 catch (Exception) { /* Player controls are recreated during startup. */ }
-                Thread.Sleep(200);
+                Thread.Sleep(120);
             }
             return null;
         });
@@ -701,16 +709,167 @@ internal sealed class SpotifySkipContext : ApplicationContext
         LogState("game mode: session next accepted=" + accepted);
     }
 
-    private void RestartSpotify(Detection hit)
+    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface Devices { void EnumAudioEndpoints(int flow, int state, out Outputs devices); }
+    [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface Outputs { void GetCount(out int count); void Item(int index, out Output device); }
+    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface Output { void Activate(ref Guid iid, int context, IntPtr args, out Sessions manager); }
+    [ComImport, Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface Sessions { void Control(); void Volume(); void GetSessionEnumerator(out Channels channels); }
+    [ComImport, Guid("E2F5BB11-0570-40CA-ACDD-3AA01277DEE8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface Channels { void GetCount(out int count); void GetSession(int index, [MarshalAs(UnmanagedType.IUnknown)] out object session); }
+    [ComImport, Guid("BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface ChannelInfo
+    {
+        void State(out int state); void Name(); void SetName(); void Icon(); void SetIcon();
+        void Group(); void SetGroup(); void Register(); void Unregister();
+        void Identifier([MarshalAs(UnmanagedType.LPWStr)] out string id);
+        void Instance(); void ProcessId(out int pid);
+    }
+    [ComImport, Guid("87CE5498-68D6-44E5-9215-6DA47EF883D8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface ChannelVolume { void SetMasterVolume(float level, ref Guid context); void GetMasterVolume(out float level); }
+
+    // Access only Spotify's per-app mixer channels, including non-default headphones.
+    private static bool VisitMixer(Func<string, ChannelVolume, float, bool> visit)
+    {
+        bool found = false;
+        var ids = new HashSet<int>();
+        foreach (var p in Process.GetProcessesByName("Spotify")) using (p) ids.Add(p.Id);
+        if (ids.Count == 0) return false;
+        var devices = (Devices)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")));
+        Outputs outputs;
+        devices.EnumAudioEndpoints(0, 1, out outputs);
+        int count;
+        outputs.GetCount(out count);
+        for (int i = 0; i < count; i++)
+        {
+            try
+            {
+                Output output;
+                outputs.Item(i, out output);
+                Guid iid = typeof(Sessions).GUID;
+                Sessions manager;
+                output.Activate(ref iid, 23, IntPtr.Zero, out manager);
+                Channels channels;
+                manager.GetSessionEnumerator(out channels);
+                int size;
+                channels.GetCount(out size);
+                for (int j = 0; j < size; j++)
+                {
+                    object session;
+                    channels.GetSession(j, out session);
+                    try
+                    {
+                        var info = (ChannelInfo)session;
+                        int pid, state;
+                        info.ProcessId(out pid);
+                        if (!ids.Contains(pid)) continue;
+                        info.State(out state);
+                        if (state == 2) continue;
+                        string id;
+                        info.Identifier(out id);
+                        float level;
+                        var volume = (ChannelVolume)session;
+                        volume.GetMasterVolume(out level);
+                        found |= visit(id, volume, level);
+                    }
+                    finally { Marshal.ReleaseComObject(session); }
+                }
+            }
+            catch (COMException) { }
+        }
+        return found;
+    }
+
+    private readonly Dictionary<string, float> originals = new Dictionary<string, float>();
+    private readonly Dictionary<string, float> limits = new Dictionary<string, float>();
+    private double? pendingVolume;
+    private string MixerFile { get { return Path.Combine(Path.GetDirectoryName(counterFile), "mixer.dat"); } }
+
+    private void LoadMixerState()
+    {
+        if (!File.Exists(MixerFile)) return;
+        try
+        {
+            using (var input = new BinaryReader(File.OpenRead(MixerFile)))
+            {
+                double target = input.ReadDouble();
+                if (!(target >= 0 && target <= 1)) return;
+                while (input.BaseStream.Position < input.BaseStream.Length)
+                {
+                    string id = input.ReadString();
+                    float original = input.ReadSingle(), cap = input.ReadSingle();
+                    if (!(original >= cap && cap >= 0 && original <= 1)) throw new InvalidDataException();
+                    originals[id] = original;
+                    limits[id] = cap;
+                }
+                pendingVolume = target;
+            }
+        }
+        catch { originals.Clear(); limits.Clear(); }
+    }
+
+    private void SaveMixerState()
+    {
+        if (limits.Count == 0) { File.Delete(MixerFile); return; }
+        Directory.CreateDirectory(Path.GetDirectoryName(counterFile));
+        using (var output = new BinaryWriter(File.Create(MixerFile + ".tmp")))
+        {
+            output.Write(pendingVolume.Value);
+            foreach (var pair in limits)
+            {
+                output.Write(pair.Key);
+                output.Write(originals[pair.Key]);
+                output.Write(pair.Value);
+            }
+        }
+        if (File.Exists(MixerFile)) File.Replace(MixerFile + ".tmp", MixerFile, null);
+        else File.Move(MixerFile + ".tmp", MixerFile);
+    }
+
+    private bool LimitSpotify(double target)
+    {
+        return VisitMixer(delegate(string id, ChannelVolume channel, float level) {
+            if (!originals.ContainsKey(id)) originals[id] = level;
+            float cap = Math.Min(level, originals[id] * (float)target);
+            if (level > cap + 0.0001f)
+            {
+                Guid context = Guid.Empty;
+                limits[id] = cap;
+                SaveMixerState();
+                channel.SetMasterVolume(cap, ref context);
+                channel.GetMasterVolume(out level);
+            }
+            return level <= cap + 0.001f;
+        });
+    }
+
+    private void RestoreMixer()
+    {
+        VisitMixer(delegate(string id, ChannelVolume channel, float level) {
+            if (limits.ContainsKey(id) && Math.Abs(level - limits[id]) < 0.001f)
+            {
+                Guid context = Guid.Empty;
+                channel.SetMasterVolume(originals[id], ref context);
+            }
+            limits.Remove(id);
+            return true;
+        });
+        SaveMixerState();
+        if (limits.Count == 0) { originals.Clear(); pendingVolume = null; }
+    }
+
+    private void RestartSpotify(Detection hit, bool gaming = false)
     {
         var startup = new CancellationTokenSource();
         try
         {
             double? volume = null;
-            if (ProtectGame()) return;
+            if (!gaming && ProtectGame()) return;
             if (hit.Browser == IntPtr.Zero && preserveVolume)
             {
-                volume = SyncVolume(null, 1800);
+                volume = pendingVolume ?? SyncVolume(null, 1800);
                 if (paused) return;
                 if (!volume.HasValue)
                 {
@@ -720,7 +879,14 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 }
                 LogState("volume saved " + volume.Value.ToString("P0"));
             }
-            if (paused || ProtectGame()) return;
+            if (paused || (!gaming && ProtectGame())) return;
+            if (gaming && volume.HasValue)
+            {
+                if (!VisitMixer(delegate(string id, ChannelVolume channel, float level) {
+                    if (!originals.ContainsKey(id)) originals[id] = level;
+                    return true;
+                })) { LogState("no Spotify mixer channel; launch cancelled"); return; }
+            }
             skippedCount++;
             SaveCounters();
             RefreshTooltip();
@@ -757,7 +923,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 var stop = startup.Token;
                 ThreadPool.QueueUserWorkItem(delegate { WatchStartup(previous, stop); });
                 long result = executable == null ? 0 :
-                    ShellExecute(IntPtr.Zero, "open", executable, "--autostart --minimized", null, ShowMinNoActivate).ToInt64();
+                    ShellExecute(IntPtr.Zero, "open", executable, "--minimized", null, ShowMinNoActivate).ToInt64();
                 if (result <= 32)
                 {
                     LogState("background launch via protocol");
@@ -771,9 +937,26 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 Process.Start(new ProcessStartInfo(executable ?? "spotify:") { UseShellExecute = true });
                 LogState("foreground launch requested");
             }
+            if (gaming && volume.HasValue)
+            {
+                pendingVolume = volume;
+                var wait = Stopwatch.StartNew();
+                while (!paused && wait.ElapsedMilliseconds < 12000 && !LimitSpotify(volume.Value))
+                    Thread.Sleep(200);
+                if (paused || !LimitSpotify(volume.Value))
+                {
+                    LogState("mixer unavailable; Play withheld");
+                    Notify("Не удалось подтвердить уровень микшера Spotify перед Play.");
+                    return;
+                }
+                LogState("game mixer guard " + volume.Value.ToString("P0"));
+                var actual = SyncVolume(null, 1500);
+                if (actual.HasValue && actual.Value <= volume.Value + 0.001) RestoreMixer();
+                WaitForPlayback(false, IntPtr.Zero, null, true);
+                return;
+            }
             if (volume.HasValue)
             {
-                Thread.Sleep(2200);
                 if (!SyncVolume(volume, 15000, background).HasValue)
                 {
                     LogState("volume restore unconfirmed; Play withheld");
@@ -782,7 +965,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 }
                 LogState("volume restored " + volume.Value.ToString("P0"));
             }
-            WaitForPlayback(false, IntPtr.Zero, volume.HasValue, background);
+            WaitForPlayback(false, IntPtr.Zero, volume, background);
             if (background) Thread.Sleep(800);
         }
         catch (Exception e)
@@ -803,17 +986,32 @@ internal sealed class SpotifySkipContext : ApplicationContext
         PostMessage(hWnd, WmKeyUp, (IntPtr)VkF5, IntPtr.Zero);
     }
 
-    private void WaitForPlayback(bool browser, IntPtr browserWindow, bool playerReady = false, bool background = false)
+    private void WaitForPlayback(bool browser, IntPtr browserWindow, double? volume = null, bool background = false)
     {
         DateTime deadline = DateTime.UtcNow.AddSeconds(40);
         bool sent = false;
         bool invoked = false;
-        if (!playerReady) Thread.Sleep(2500);
+        if (!volume.HasValue) Thread.Sleep(2500);
         while (!paused && DateTime.UtcNow < deadline)
         {
             try
             {
                 Media media = browser ? new Media() : ReadMedia();
+                // Startup can reset the slider after the first successful write.
+                // Respect any quieter level selected while the player was loading.
+                if (volume.HasValue && !sent && !invoked &&
+                    (!background || media.Source != null || DateTime.UtcNow >= deadline.AddSeconds(-35)))
+                {
+                    var confirmed = SyncVolume(volume, 2200, background, true);
+                    if (!confirmed.HasValue)
+                    {
+                        LogState("volume recheck failed; Play withheld");
+                        if (!paused) Notify("Не удалось проверить громкость перед Play.");
+                        return;
+                    }
+                    volume = confirmed;
+                    if (paused) return;
+                }
                 if (media.Source != null)
                 {
                     if (media.State == "Playing")
