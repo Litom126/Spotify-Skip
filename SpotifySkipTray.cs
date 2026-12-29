@@ -14,9 +14,9 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyProduct("Spotify Skip")]
 [assembly: System.Reflection.AssemblyCompany("Litom")]
-[assembly: System.Reflection.AssemblyVersion("0.9.6.0")]
-[assembly: System.Reflection.AssemblyFileVersion("0.9.6.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("0.9.6 Beta")]
+[assembly: System.Reflection.AssemblyVersion("1.0.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.1.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.1")]
 
 internal sealed class SpotifySkipContext : ApplicationContext
 {
@@ -72,11 +72,14 @@ internal sealed class SpotifySkipContext : ApplicationContext
     }
 
     private static readonly Regex[] AdMarkerPatterns = new Regex[] {
-        new Regex(@"^\s*(?:ad|advertisement)(?:\s+\d+\s+(?:of|/)\s+\d+)?\s*$", RegexOptions.IgnoreCase),
-        new Regex(@"^\s*(?:реклама|объявление|оголошення)(?:\s+\d+\s*(?:из|із|з|/)\s*\d+)?\s*$", RegexOptions.IgnoreCase)
+        new Regex(@"^\s*(?:spotify(?:\s*[-–—|:·•]\s*|\s+))?(?:ad|advertisement|ad break|реклама|объявление|оголошення|рекламное объявление|рекламне оголошення)(?:\s+spotify)?(?:[\s:·•,–—-]+\d{1,2}\s*(?:of|из|із|зі|з|/)\s*\d{1,2})?(?:\s*[-–—|:·•]\s*spotify)?\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)
     };
     private static readonly Regex PlayerPromo = new Regex(
-        @"^\s*(?:слухайте музику без реклами|слушайте музыку без рекламы|listen to music,? ad-free|listen to music without ads)[.!]?\s*$",
+        @"^\s*(?:spotify\s*[-–—|:·•]\s*)?(?:слухайте\s+музику\s+без\s+реклами|слушайте\s+музыку\s+без\s+рекламы|listen\s+to\s+music,?\s+(?:ad[-‑ ]free|without\s+ads))(?:\s+(?:с|з|із|with)\s+(?:spotify\s+)?premium)?[.!]?(?:\s*[-–—|:·•]\s*spotify)?\s*$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    // Only use offer titles in Spotify playback metadata, never for sidebar buttons.
+    private static readonly Regex PremiumTitle = new Regex(
+        @"^\s*(?:(?:try|get|upgrade to|go|switch to|попробуйте|перейдите на|оформите|подключите|спробуйте|перейдіть на|оформіть|підключіть)\s+(?:spotify\s+)?(?:premium|премиум|преміум)|spotify premium|музика\s+без\s+реклами|музыка\s+без\s+рекламы|ad[-‑ ]free\s+music)[.!]?\s*$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex[] PremiumOfferPatterns = new Regex[] {
         new Regex(@"^\s*(?:try|get|upgrade to|go to|switch to)\s+(?:spotify\s+)?premium(?:\b.*)?$", RegexOptions.IgnoreCase),
@@ -133,10 +136,11 @@ internal sealed class SpotifySkipContext : ApplicationContext
         var autoItem = AddSwitch(menu, "Автоматический пропуск рекламы", "skip-off", delegate(bool on) {
             paused = !on;
             statusItem.Text = on ? "Статус: ищу Spotify" : "Статус: пауза";
+            RefreshTooltip();
         });
         AddSwitch(menu, "Перезапуск Spotify", "restart-off", delegate(bool on) { restartEnabled = on; });
         AddSwitch(menu, "Автоматическое воспроизведение", "play-off", delegate(bool on) { autoplay = on; });
-        AddSwitch(menu, "Сохранять громкость Spotify", "volume-off", delegate(bool on) { preserveVolume = on; });
+        AddSwitch(menu, "Сохранять громкость Spotify (эксперимент)", "volume-on", delegate(bool on) { preserveVolume = on; }, false);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Сохранить диагностику окон", null, delegate { SaveWindowDiagnostics(); });
         menu.Items.Add("Выход", null, delegate { ExitThread(); });
@@ -155,17 +159,17 @@ internal sealed class SpotifySkipContext : ApplicationContext
         timer.Start();
     }
 
-    private ToolStripMenuItem AddSwitch(ContextMenuStrip menu, string label, string file, Action<bool> apply)
+    private ToolStripMenuItem AddSwitch(ContextMenuStrip menu, string label, string file, Action<bool> apply, bool defaultOn = true)
     {
         string path = Path.Combine(Path.GetDirectoryName(counterFile), file);
-        var item = new ToolStripMenuItem(label) { Checked = !File.Exists(path), CheckOnClick = true };
+        var item = new ToolStripMenuItem(label) { Checked = File.Exists(path) != defaultOn, CheckOnClick = true };
         apply(item.Checked);
         item.Click += delegate {
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(path));
-                if (item.Checked) File.Delete(path);
-                else File.WriteAllText(path, "off");
+                if (item.Checked == defaultOn) File.Delete(path);
+                else File.WriteAllText(path, item.Checked ? "on" : "off");
                 apply(item.Checked);
             }
             catch
@@ -297,7 +301,9 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 result.HasArtist = !String.IsNullOrWhiteSpace(p.Artist);
                 result.Ad |= HasExplicitAdMarker(new List<string> { p.Title ?? "", p.Subtitle ?? "" })
                     && (!result.HasArtist || String.Equals(p.Artist, "Spotify", StringComparison.OrdinalIgnoreCase) || !result.Next);
-                if (PlayerPromo.IsMatch(p.Title ?? "")) result.Ad = true;
+                if (PlayerPromo.IsMatch(p.Title ?? "") || PlayerPromo.IsMatch(p.Subtitle ?? "")) result.Ad = true;
+                if (!result.Next && String.Equals(p.Artist, "Spotify", StringComparison.OrdinalIgnoreCase)
+                    && PremiumTitle.IsMatch(p.Title ?? "")) result.Ad = true;
             }
             return result;
         }
@@ -373,7 +379,8 @@ internal sealed class SpotifySkipContext : ApplicationContext
 
     private string BuildTooltip()
     {
-        string tooltip = "Spotify Skip by Litom | v" + Application.ProductVersion + " | скипов: " + skippedCount;
+        string tooltip = "Spotify Skip by Litom | v" + Application.ProductVersion +
+            (paused ? " | пауза" : "") + " | скипов: " + skippedCount;
         if (tooltip.Length > 63) tooltip = tooltip.Substring(0, 63);
         return tooltip;
     }
