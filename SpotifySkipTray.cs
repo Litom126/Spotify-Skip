@@ -15,12 +15,12 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyProduct("Spotify Skip")]
 [assembly: System.Reflection.AssemblyCompany("Litom")]
-[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.2.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.2.1.0")]
 #if RELEASE_BUILD
-[assembly: System.Reflection.AssemblyInformationalVersion("1.2.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.2.1")]
 #else
-[assembly: System.Reflection.AssemblyInformationalVersion("1.2.0 Test")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.2.1 Test")]
 #endif
 
 internal sealed class TrayRenderer : ToolStripRenderer
@@ -316,8 +316,96 @@ internal static class AppLinks
     }
 }
 
+internal sealed class PersonalAdLabels
+{
+    internal readonly string FileName;
+    private volatile HashSet<string> labels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    internal PersonalAdLabels(string folder)
+    {
+        FileName = Path.Combine(folder, "ad-labels.txt");
+        try { labels = Read(); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    internal static string Clean(string text)
+    {
+        if (String.IsNullOrWhiteSpace(text) || text.Length > 512) return "";
+        try { return Regex.Replace(text.Normalize(), @"\s+", " ").Trim(); }
+        catch (ArgumentException) { return ""; }
+    }
+
+    internal static bool Valid(string text)
+    {
+        return text.Length >= 2 && text.Length <= 180 && Regex.IsMatch(text, @"\p{L}") &&
+            !Regex.IsMatch(text, @"^(?:не определено|spotify(?: free| premium)?|premium|unknown|null)$",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    }
+
+    private HashSet<string> Read()
+    {
+        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (File.Exists(FileName))
+            foreach (string line in File.ReadLines(FileName, Encoding.UTF8))
+            {
+                string value = Clean(line);
+                if (Valid(value)) result.Add(value);
+            }
+        return result;
+    }
+
+    internal bool Add(string text)
+    {
+        string value = Clean(text);
+        if (!Valid(value)) return false;
+        lock (this)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(FileName));
+            var copy = Read();
+            if (!copy.Add(value)) { labels = copy; return false; }
+            using (var file = new FileStream(FileName, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read))
+            {
+                bool separate = false;
+                if (file.Length > 0)
+                {
+                    file.Seek(-1, SeekOrigin.End);
+                    separate = file.ReadByte() != '\n';
+                }
+                using (var writer = new StreamWriter(file, new UTF8Encoding(false)))
+                {
+                    if (separate) writer.WriteLine();
+                    writer.WriteLine(value);
+                }
+            }
+            labels = copy;
+            return true;
+        }
+    }
+
+    internal static string Pick(string title, string subtitle, string caption, bool hasTrackArtist, bool next)
+    {
+        if (hasTrackArtist && next) return null;
+        foreach (string raw in new[] { title, subtitle, caption })
+        {
+            string value = Clean(raw);
+            if (Valid(value)) return value;
+        }
+        return null;
+    }
+
+    internal bool Matches(string title, string subtitle, string caption, bool hasTrackArtist, bool next)
+    {
+        var snapshot = labels;
+        if (snapshot.Count == 0 || (hasTrackArtist && next)) return false;
+        return snapshot.Contains(Clean(title)) || snapshot.Contains(Clean(subtitle)) ||
+            snapshot.Contains(Clean(caption));
+    }
+}
+
 internal sealed class SpotifySkipContext : ApplicationContext
 {
+    private static readonly PersonalAdLabels personal = new PersonalAdLabels(
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SpotifySkip"));
     private ToolStripMenuItem updateItem;
     private bool daily, updating;
     private DateTime nextCheck;
@@ -410,48 +498,22 @@ internal sealed class SpotifySkipContext : ApplicationContext
 
     private void MarkMissedAd()
     {
-        string mode;
-        HasAdCaption(out mode);
-        string state = mode == "minimized" ? "свёрнуто" : mode == "foreground" ? "активно" :
-            mode == "background" ? "в фоне" : mode == "hidden" ? "скрыто" : "не найдено";
-        string spotify = "не определена";
-        foreach (var p in Process.GetProcessesByName("Spotify"))
-            using (p) {
-                try { spotify = p.MainModule.FileVersionInfo.ProductVersion ?? spotify; }
-                catch { }
-            }
+        string mode, caption;
+        HasAdCaption(out mode, out caption);
         var ui = tray.ContextMenuStrip;
         ThreadPool.QueueUserWorkItem(delegate {
-            string name = "Не определено";
+            string note;
             try {
-                Media m = ReadMedia(false);
-                if (m.Ad && !String.IsNullOrWhiteSpace(m.Title))
-                    name = Regex.Replace(m.Title, @"\s+", " ").Trim();
-            } catch { }
-            try { ui.BeginInvoke(new MethodInvoker(delegate {
-                using (var form = new Form { Text = "Отметить пропущенную рекламу", StartPosition = FormStartPosition.CenterScreen,
-                    FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false,
-                    ClientSize = new Size(400, 191), Font = SystemFonts.MessageBoxFont })
-                {
-                    string fields = "Spotify Skip: " + Application.ProductVersion + "\r\nSpotify: " + spotify + "\r\nОкно: " + state;
-                    form.Controls.Add(new Label { Text = fields + "\r\nНазвание рекламы", AutoSize = true, Location = new Point(15, 12) });
-                    var title = new TextBox { Text = name, MaxLength = 180, Bounds = new Rectangle(16, 89, 368, 24) };
-                    form.Controls.Add(title);
-                    form.Controls.Add(new Label { Text = "Сохранится только на этом компьютере.", AutoSize = true, Location = new Point(15, 119) });
-                    var save = new Button { Text = "Сохранить", DialogResult = DialogResult.OK, Bounds = new Rectangle(180, 149, 100, 30) };
-                    var cancel = new Button { Text = "Отмена", DialogResult = DialogResult.Cancel, Bounds = new Rectangle(286, 149, 98, 30) };
-                    form.Controls.Add(save); form.Controls.Add(cancel);
-                    form.AcceptButton = save; form.CancelButton = cancel;
-                    if (form.ShowDialog() != DialogResult.OK) return;
-                    try {
-                        Directory.CreateDirectory(reportFolder);
-                        string label = String.IsNullOrWhiteSpace(title.Text) ? "Не определено" : title.Text.Trim();
-                        File.AppendAllText(Path.Combine(reportFolder, "missed-ads.txt"),
-                            fields + "\r\nРеклама: " + Regex.Replace(label, @"\s+", " ") + "\r\n\r\n");
-                        Notify("Отметка сохранена в AdTests\\missed-ads.txt.");
-                    } catch { Notify("Не удалось сохранить отметку."); }
-                }
-            })); } catch (InvalidOperationException) { }
+                var media = ReadMedia(false);
+                string label = media.State == "Playing" || media.State == "Paused"
+                    ? PersonalAdLabels.Pick(media.Title, media.Subtitle, caption, media.HasTrackArtist, media.Next)
+                    : null;
+                if (label == null) note = "Рекламная метка не найдена. Отметьте рекламу, пока она звучит.";
+                else note = (personal.Add(label) ? "Метка сохранена: " : "Метка уже есть: ") + label;
+            }
+            catch { note = "Не удалось сохранить рекламную метку."; }
+            try { ui.BeginInvoke(new MethodInvoker(delegate { Notify(note); })); }
+            catch (InvalidOperationException) { }
         });
     }
 
@@ -809,15 +871,13 @@ internal sealed class SpotifySkipContext : ApplicationContext
         menu.Items.Add(visualMenu);
 #endif
         var markMenu = new ToolStripMenuItem("Отметить пропущенную рекламу", null, delegate {
-            if (!test.Active)
+            if (test.Active)
             {
-                MarkMissedAd();
-                return;
+                var run = visual;
+                if (run != null) Interlocked.Exchange(ref run.Mark, 1);
+                test.Event("manual mark: possible missed ad");
             }
-            var run = visual;
-            if (run != null) Interlocked.Exchange(ref run.Mark, 1);
-            test.Event("manual mark: possible missed ad");
-            if (!test.Failed) Notify("Момент отмечен в отчёте.");
+            MarkMissedAd();
         });
         menu.Items.Add(markMenu);
 #if !RELEASE_BUILD
@@ -942,13 +1002,14 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 // Keep frequent checks limited to the native player caption.
                 if (!caption && !previousCaption && DateTime.UtcNow < nextFullScan) return;
                 nextFullScan = DateTime.UtcNow.AddSeconds(3);
+
                 if (pendingVolume.HasValue && mode == "foreground" && PlayerIsActive())
                 {
                     // Finish a pending adjustment only when the user is back in Spotify.
                     if (SyncVolume(pendingVolume, 2000, false, true).HasValue)
                         RestoreMixer();
                 }
-                Media media = ReadMedia(false);
+                Media media = ReadMedia(false, false, windowTitle);
                 if (pendingVolume.HasValue && media.State == "Playing" && !media.Ad && !caption)
                     ReleaseVerifiedMixerLimit();
                 bool captionConfirmed = caption && (media.State == "Playing" ||
@@ -1010,7 +1071,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
         public string State = "нет сессии Spotify";
         public bool Ad;
         public bool WindowAd;
-        public bool HasArtist;
+        public bool HasArtist, HasTrackArtist;
         public bool Next;
         public bool CanPlay;
         public string Title, Subtitle;
@@ -1053,9 +1114,9 @@ internal sealed class SpotifySkipContext : ApplicationContext
         }
     }
 
-    private static Media ReadMedia(bool checkCaption = true, bool startupStatus = false)
+    private static Media ReadMedia(bool checkCaption = true, bool startupStatus = false, string caption = null)
     {
-        try { return QueryMedia(checkCaption, startupStatus); }
+        try { return QueryMedia(checkCaption, startupStatus, caption); }
         catch (Exception e)
         {
             manager = null;
@@ -1071,7 +1132,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
         return op.Status == Windows.Foundation.AsyncStatus.Completed;
     }
 
-    private static Media QueryMedia(bool checkCaption, bool startupStatus)
+    private static Media QueryMedia(bool checkCaption, bool startupStatus, string caption)
     {
         var current = manager;
         if (current == null)
@@ -1092,7 +1153,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
             if (checkCaption && result.State == "Playing")
             {
                 string mode;
-                result.WindowAd = HasAdCaption(out mode);
+                result.WindowAd = HasAdCaption(out mode, out caption);
                 result.Ad = result.WindowAd;
                 if (result.WindowAd) return result;
             }
@@ -1101,6 +1162,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
             if (p != null)
             {
                 result.HasArtist = !String.IsNullOrWhiteSpace(p.Artist);
+                result.HasTrackArtist = result.HasArtist && !String.Equals(p.Artist, "Spotify", StringComparison.OrdinalIgnoreCase);
                 result.Title = p.Title;
                 result.Subtitle = p.Subtitle;
                 result.Ad |= HasExplicitAdMarker(new List<string> { p.Title ?? "", p.Subtitle ?? "" })
@@ -1109,6 +1171,8 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 if (!result.Next && String.Equals(p.Artist, "Spotify", StringComparison.OrdinalIgnoreCase)
                     && PremiumTitle.IsMatch(p.Title ?? "")) result.Ad = true;
             }
+            result.Ad |= personal.Matches(result.Title, result.Subtitle, caption,
+                result.HasTrackArtist, result.Next);
             return result;
         }
         return new Media();
@@ -2192,7 +2256,7 @@ internal sealed class AdTest
             lastSample = null;
             samples = restarts = confirmed = marks = 0;
             Failed = false;
-            File.WriteAllText(path, "Spotify Skip 1.2.0 Test | " + now.ToLocalTime().ToString("s") +
+            File.WriteAllText(path, "Spotify Skip 1.2.1 Test | " + now.ToLocalTime().ToString("s") +
                 " -> " + EndUtc.ToLocalTime().ToString("s") + Environment.NewLine +
                 "candidate = возможная реклама, detected = метка детектора. Повторные строки не означают отдельные ролики." + Environment.NewLine,
                 Encoding.UTF8);
