@@ -13,7 +13,7 @@ if not exist "%CSC%" (
 
 set "FW=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319"
 if not exist "%FW%\WPF\UIAutomationClient.dll" set "FW=%WINDIR%\Microsoft.NET\Framework\v4.0.30319"
-set "OUT=%TEMP%\SpotifySkip-release-source"
+set "OUT=%LOCALAPPDATA%\Programs\SpotifySkip\Source"
 if not exist "%OUT%" mkdir "%OUT%"
 
 "%CSC%" /nologo /define:RELEASE_BUILD /codepage:65001 /r:"%FW%\System.Runtime.dll" /r:"%FW%\System.Runtime.InteropServices.WindowsRuntime.dll" /r:"%FW%\System.Runtime.WindowsRuntime.dll" /r:"%WINDIR%\System32\WinMetadata\Windows.Foundation.winmd" /r:"%WINDIR%\System32\WinMetadata\Windows.Media.winmd" /r:"%WINDIR%\System32\WinMetadata\Windows.Graphics.winmd" /r:"%WINDIR%\System32\WinMetadata\Windows.Storage.winmd" /r:"%WINDIR%\System32\WinMetadata\Windows.Globalization.winmd" /target:winexe /platform:x64 /win32icon:SpotifySkip.ico /optimize+ /out:"%OUT%\SpotifySkip.exe" /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:"%FW%\WPF\UIAutomationClient.dll" /r:"%FW%\WPF\UIAutomationTypes.dll" /r:"%FW%\WPF\WindowsBase.dll" SpotifySkipTray.cs

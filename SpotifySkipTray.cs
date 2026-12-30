@@ -15,12 +15,12 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyProduct("Spotify Skip")]
 [assembly: System.Reflection.AssemblyCompany("Litom")]
-[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.2.0.0")]
 #if RELEASE_BUILD
-[assembly: System.Reflection.AssemblyInformationalVersion("1.1.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.2.0")]
 #else
-[assembly: System.Reflection.AssemblyInformationalVersion("1.1.0 Test")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.2.0 Test")]
 #endif
 
 internal sealed class TrayRenderer : ToolStripRenderer
@@ -252,6 +252,67 @@ internal static class StableUpdate
             catch { File.Move(backup, target); throw; }
         }
         finally { if (File.Exists(temp)) File.Delete(temp); }
+    }
+}
+
+internal static class AppLinks
+{
+#if RELEASE_BUILD
+    private const string Name = "Spotify Skip";
+#else
+    private const string Name = "Spotify Skip Test";
+#endif
+
+    internal static string Location(Environment.SpecialFolder folder)
+    {
+        string dir = Environment.GetFolderPath(folder);
+        if (String.IsNullOrEmpty(dir)) throw new DirectoryNotFoundException();
+        return Path.Combine(dir, Name + ".lnk");
+    }
+
+    // Do not repoint or remove a shortcut belonging to another copy.
+    internal static bool Matches(string path)
+    {
+        if (!File.Exists(path)) return false;
+        return Access(path, false);
+    }
+
+    private static bool Access(string path, bool save)
+    {
+        dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true));
+        dynamic link = null;
+        try
+        {
+            link = shell.CreateShortcut(path);
+            if (save)
+            {
+                link.TargetPath = Application.ExecutablePath;
+                link.WorkingDirectory = Application.StartupPath;
+                link.Arguments = "";
+                link.IconLocation = Application.ExecutablePath + ",0";
+                link.Description = Name + " by Litom";
+                link.Save();
+            }
+            return String.Equals((string)link.TargetPath, Application.ExecutablePath, StringComparison.OrdinalIgnoreCase)
+                && String.IsNullOrEmpty((string)link.Arguments);
+        }
+        finally
+        {
+            if (link != null) Marshal.FinalReleaseComObject((object)link);
+            Marshal.FinalReleaseComObject((object)shell);
+        }
+    }
+
+    internal static void Set(string path, bool enabled)
+    {
+        if (File.Exists(path) && !Matches(path))
+            throw new IOException("Одноимённый ярлык ведёт к другой программе или версии. Он оставлен без изменений.");
+        if (enabled)
+        {
+            Access(path, true);
+            if (!Matches(path)) throw new IOException("Не удалось проверить ярлык.");
+        }
+        else if (File.Exists(path)) File.Delete(path);
     }
 }
 
@@ -738,7 +799,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
         });
         AddSwitch(menu, "Перезапуск Spotify", "restart-off", delegate(bool on) { restartEnabled = on; });
         AddSwitch(menu, "Автоматическое воспроизведение", "play-off", delegate(bool on) { autoplay = on; });
-        AddSwitch(menu, "Сохранять громкость (эксперимент)", "volume-on", delegate(bool on) { preserveVolume = on; }, false);
+        AddSwitch(menu, "Сохранять громкость Spotify", "volume-on", delegate(bool on) { preserveVolume = on; }, false);
         reportFolder = Path.Combine(Path.GetDirectoryName(counterFile), "AdTests");
         menu.Items.Add(new ToolStripSeparator());
 #if !RELEASE_BUILD
@@ -774,11 +835,34 @@ internal sealed class SpotifySkipContext : ApplicationContext
             daily = on;
             if (timer != null) ScheduleMaintenance();
         }, false);
+        menu.Items.Add("Создать ярлык на рабочем столе", null, delegate {
+            try {
+                AppLinks.Set(AppLinks.Location(Environment.SpecialFolder.DesktopDirectory), true);
+                Notify("Ярлык Spotify Skip на рабочем столе готов.");
+            }
+            catch (Exception ex) { Notify("Не удалось создать ярлык. " + ex.Message); }
+        });
+        var startup = new ToolStripMenuItem("Запускать при входе в Windows") { CheckOnClick = true };
+        menu.Items.Add(startup);
+        startup.Click += delegate {
+            try {
+                AppLinks.Set(AppLinks.Location(Environment.SpecialFolder.Startup), startup.Checked);
+            }
+            catch (Exception ex) {
+                startup.Checked = !startup.Checked;
+                Notify("Автозапуск не изменён. " + ex.Message);
+            }
+        };
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Выход", null, delegate { ExitThread(); });
 
         bool switchClicked = false;
-        menu.Opening += delegate { switchClicked = false; ShowStatus(playerStatus); };
+        menu.Opening += delegate {
+            switchClicked = false;
+            ShowStatus(playerStatus);
+            try { startup.Checked = AppLinks.Matches(AppLinks.Location(Environment.SpecialFolder.Startup)); }
+            catch { startup.Checked = false; }
+        };
         menu.ItemClicked += delegate(object sender, ToolStripItemClickedEventArgs e) {
             var option = e.ClickedItem as ToolStripMenuItem;
             switchClicked = option != null && option.CheckOnClick;
@@ -2108,7 +2192,7 @@ internal sealed class AdTest
             lastSample = null;
             samples = restarts = confirmed = marks = 0;
             Failed = false;
-            File.WriteAllText(path, "Spotify Skip 1.1.0 Test | " + now.ToLocalTime().ToString("s") +
+            File.WriteAllText(path, "Spotify Skip 1.2.0 Test | " + now.ToLocalTime().ToString("s") +
                 " -> " + EndUtc.ToLocalTime().ToString("s") + Environment.NewLine +
                 "candidate = возможная реклама, detected = метка детектора. Повторные строки не означают отдельные ролики." + Environment.NewLine,
                 Encoding.UTF8);
