@@ -15,61 +15,66 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyProduct("Spotify Skip")]
 [assembly: System.Reflection.AssemblyCompany("Litom")]
-[assembly: System.Reflection.AssemblyVersion("1.2.2.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.2.2.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.3.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.2.3.0")]
 #if RELEASE_BUILD
-[assembly: System.Reflection.AssemblyInformationalVersion("1.2.2")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.2.3")]
 #else
-[assembly: System.Reflection.AssemblyInformationalVersion("1.2.2 Test")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.2.3 Test")]
 #endif
 
 internal sealed class TrayMenu : ContextMenuStrip
 {
-    private readonly ToolTip tip = new ToolTip { ShowAlways = true, OwnerDraw = !SystemInformation.HighContrast };
     private string visibleText;
     private Rectangle numberArea;
     internal string ShortCount;
     internal long ExactCount;
 
-    internal TrayMenu()
+    internal bool DrawCount(Graphics g, ToolStripItem item, int left, int right, Color ink)
     {
-        if (tip.OwnerDraw)
+        const TextFormatFlags flags = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine |
+            TextFormatFlags.NoPrefix | TextFormatFlags.VerticalCenter;
+        const string prefix = "Скипов: ";
+        int start = left + TextRenderer.MeasureText(g, prefix, item.Font, Size.Empty, flags).Width;
+        int end = left + TextRenderer.MeasureText(g, prefix + ShortCount, item.Font, Size.Empty, flags).Width;
+        numberArea = new Rectangle(item.Bounds.X + start, item.Bounds.Y, end - start, item.Height);
+        if (visibleText == null || ExactCount < 1000000) return false;
+
+        int split = item.Text.IndexOf("  ·  ", StringComparison.Ordinal);
+        if (split < 0) return false;
+        string suffix = item.Text.Substring(split);
+        visibleText = FullCount();
+        string line = prefix + visibleText + suffix;
+        if (TextRenderer.MeasureText(g, line, item.Font, Size.Empty, flags).Width > right - left)
         {
-            tip.Popup += delegate(object sender, PopupEventArgs e) {
-                var size = TextRenderer.MeasureText(visibleText, Font);
-                e.ToolTipSize = new Size(size.Width + 18, size.Height + 10);
-            };
-            tip.Draw += delegate(object sender, DrawToolTipEventArgs e) {
-                e.Graphics.Clear(Color.FromArgb(49, 51, 57));
-                TextRenderer.DrawText(e.Graphics, e.ToolTipText, Font, e.Bounds, Color.White,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
-            };
+            line = visibleText + suffix;
+            start = left;
         }
+        TextRenderer.DrawText(g, line, item.Font, new Rectangle(left, 0, right-left, item.Height),
+            ink, flags | TextFormatFlags.EndEllipsis);
+        int width = TextRenderer.MeasureText(g, visibleText, item.Font, Size.Empty, flags).Width;
+        numberArea = new Rectangle(item.Bounds.X + start, item.Bounds.Y, width, item.Height);
+        return true;
     }
 
-    internal void MeasureCount(Graphics g, ToolStripItem item, int left)
+    private string FullCount()
     {
-        const TextFormatFlags flags = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine;
-        int prefix = TextRenderer.MeasureText(g, "Скипов: ", item.Font, Size.Empty, flags).Width;
-        int end = TextRenderer.MeasureText(g, "Скипов: " + ShortCount, item.Font, Size.Empty, flags).Width;
-        numberArea = new Rectangle(item.Bounds.X + left + prefix, item.Bounds.Y, end - prefix, item.Height);
+        return ExactCount.ToString("#,0", System.Globalization.CultureInfo.InvariantCulture).Replace(',', ' ');
     }
 
     private void HideCount()
     {
         if (visibleText == null) return;
-        tip.Hide(this);
         visibleText = null;
+        Invalidate(new Rectangle(0, numberArea.Top, Width, numberArea.Height));
     }
 
     internal void TrackCount(Point point)
     {
         if (!Visible || ExactCount < 1000000 || !numberArea.Contains(point)) { HideCount(); return; }
-        string text = ExactCount.ToString("#,0", System.Globalization.CultureInfo.InvariantCulture).Replace(',', ' ');
-        if (visibleText == text) return;
-        HideCount();
-        visibleText = text;
-        tip.Show(text, this, numberArea.Left, numberArea.Bottom + 2);
+        if (visibleText != null) return;
+        visibleText = FullCount();
+        Invalidate(new Rectangle(0, numberArea.Top, Width, numberArea.Height));
     }
 
     // The read-only status item is disabled, so track the pointer on its parent menu.
@@ -86,11 +91,6 @@ internal sealed class TrayMenu : ContextMenuStrip
         base.OnClosed(e);
     }
 
-    protected override void Dispose(bool disposing)
-    {
-        if (disposing) { HideCount(); tip.Dispose(); }
-        base.Dispose(disposing);
-    }
 }
 
 internal sealed class TrayRenderer : ToolStripRenderer
@@ -190,11 +190,12 @@ internal sealed class TrayRenderer : ToolStripRenderer
         }
         g.Restore(saved);
         int left = Px(header ? 46 : 19);
-        if (item == status) ((TrayMenu)e.ToolStrip).MeasureCount(g, item, left);
+
         Color ink = item == title || hot ? Color.White :
             item == status ? Color.FromArgb(177, 182, 192) :
             !item.Enabled ? Color.FromArgb(140, 144, 154) :
             item == exit ? Color.FromArgb(255, 131, 138) : Color.FromArgb(236, 237, 240);
+        if (item == status && ((TrayMenu)e.ToolStrip).DrawCount(g, item, left, w - Px(16), ink)) return;
         TextRenderer.DrawText(g, item.Text, item.Font,
             new Rectangle(left, 0, w - left - Px(item.CheckOnClick ? 59 : 16), h), ink,
             TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.VerticalCenter |
@@ -2418,7 +2419,7 @@ internal sealed class AdTest
             lastSample = null;
             samples = restarts = confirmed = marks = 0;
             Failed = false;
-            File.WriteAllText(path, "Spotify Skip 1.2.2 Test | " + now.ToLocalTime().ToString("s") +
+            File.WriteAllText(path, "Spotify Skip 1.2.3 Test | " + now.ToLocalTime().ToString("s") +
                 " -> " + EndUtc.ToLocalTime().ToString("s") + Environment.NewLine +
                 "candidate = возможная реклама, detected = метка детектора. Повторные строки не означают отдельные ролики." + Environment.NewLine,
                 Encoding.UTF8);
