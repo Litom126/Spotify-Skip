@@ -15,17 +15,87 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyProduct("Spotify Skip")]
 [assembly: System.Reflection.AssemblyCompany("Litom")]
-[assembly: System.Reflection.AssemblyVersion("1.2.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.2.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.2.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.2.2.0")]
 #if RELEASE_BUILD
-[assembly: System.Reflection.AssemblyInformationalVersion("1.2.1")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.2.2")]
 #else
-[assembly: System.Reflection.AssemblyInformationalVersion("1.2.1 Test")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.2.2 Test")]
 #endif
+
+internal sealed class TrayMenu : ContextMenuStrip
+{
+    private readonly ToolTip tip = new ToolTip { ShowAlways = true, OwnerDraw = !SystemInformation.HighContrast };
+    private string visibleText;
+    private Rectangle numberArea;
+    internal string ShortCount;
+    internal long ExactCount;
+
+    internal TrayMenu()
+    {
+        if (tip.OwnerDraw)
+        {
+            tip.Popup += delegate(object sender, PopupEventArgs e) {
+                var size = TextRenderer.MeasureText(visibleText, Font);
+                e.ToolTipSize = new Size(size.Width + 18, size.Height + 10);
+            };
+            tip.Draw += delegate(object sender, DrawToolTipEventArgs e) {
+                e.Graphics.Clear(Color.FromArgb(49, 51, 57));
+                TextRenderer.DrawText(e.Graphics, e.ToolTipText, Font, e.Bounds, Color.White,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+            };
+        }
+    }
+
+    internal void MeasureCount(Graphics g, ToolStripItem item, int left)
+    {
+        const TextFormatFlags flags = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine;
+        int prefix = TextRenderer.MeasureText(g, "Скипов: ", item.Font, Size.Empty, flags).Width;
+        int end = TextRenderer.MeasureText(g, "Скипов: " + ShortCount, item.Font, Size.Empty, flags).Width;
+        numberArea = new Rectangle(item.Bounds.X + left + prefix, item.Bounds.Y, end - prefix, item.Height);
+    }
+
+    private void HideCount()
+    {
+        if (visibleText == null) return;
+        tip.Hide(this);
+        visibleText = null;
+    }
+
+    internal void TrackCount(Point point)
+    {
+        if (!Visible || ExactCount < 1000000 || !numberArea.Contains(point)) { HideCount(); return; }
+        string text = ExactCount.ToString("#,0", System.Globalization.CultureInfo.InvariantCulture).Replace(',', ' ');
+        if (visibleText == text) return;
+        HideCount();
+        visibleText = text;
+        tip.Show(text, this, numberArea.Left, numberArea.Bottom + 2);
+    }
+
+    // The read-only status item is disabled, so track the pointer on its parent menu.
+    protected override void WndProc(ref Message m)
+    {
+        base.WndProc(ref m);
+        if (m.Msg == 0x0200 && Visible) TrackCount(new Point(m.LParam.ToInt32()));
+        else if (m.Msg == 0x02A3) HideCount();
+    }
+
+    protected override void OnClosed(ToolStripDropDownClosedEventArgs e)
+    {
+        HideCount();
+        base.OnClosed(e);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { HideCount(); tip.Dispose(); }
+        base.Dispose(disposing);
+    }
+}
 
 internal sealed class TrayRenderer : ToolStripRenderer
 {
-    private static readonly Color Surface = Color.FromArgb(31, 32, 35);
+    internal static readonly Color Surface = Color.FromArgb(31, 32, 35);
     private readonly Icon icon;
     private readonly ToolStripItem title, status, exit;
     private readonly float scale;
@@ -45,7 +115,9 @@ internal sealed class TrayRenderer : ToolStripRenderer
         menu.Disposed += delegate { bold.Dispose(); small.Dispose(); mainFont.Dispose(); };
         menu.ShowImageMargin = menu.ShowCheckMargin = false;
         menu.BackColor = Surface;
-        int width = Px(340);
+        // Reserve the widest normal status before the menu opens, so it never jumps during playback.
+        int width = Math.Max(Px(340), TextRenderer.MeasureText(
+            "Скипов: 999,99 квадрлн  ·  Мониторинг отключён", status.Font).Width + Px(74));
         foreach (ToolStripItem item in menu.Items)
         {
             if (item is ToolStripSeparator) continue;
@@ -63,7 +135,7 @@ internal sealed class TrayRenderer : ToolStripRenderer
         menu.MinimumSize = new Size(width, 0);
     }
 
-    private static GraphicsPath Shape(Rectangle r, int radius)
+    internal static GraphicsPath Shape(Rectangle r, int radius)
     {
         var p = new GraphicsPath();
         int d = radius * 2;
@@ -118,6 +190,7 @@ internal sealed class TrayRenderer : ToolStripRenderer
         }
         g.Restore(saved);
         int left = Px(header ? 46 : 19);
+        if (item == status) ((TrayMenu)e.ToolStrip).MeasureCount(g, item, left);
         Color ink = item == title || hot ? Color.White :
             item == status ? Color.FromArgb(177, 182, 192) :
             !item.Enabled ? Color.FromArgb(140, 144, 154) :
@@ -126,6 +199,75 @@ internal sealed class TrayRenderer : ToolStripRenderer
             new Rectangle(left, 0, w - left - Px(item.CheckOnClick ? 59 : 16), h), ink,
             TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.VerticalCenter |
             TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+    }
+}
+
+internal sealed class UpdatePrompt : Form
+{
+    private readonly Font body = new Font("Segoe UI", 10f);
+    private readonly Font heading = new Font("Segoe UI", 14f, FontStyle.Bold);
+    private readonly Font brand = new Font("Segoe UI", 10f, FontStyle.Bold);
+    private readonly float scale;
+    private int Px(int n) { return (int)Math.Round(n * scale); }
+
+    internal UpdatePrompt(Icon appIcon, string current, string latest)
+    {
+        Font = body;
+        scale = body.Height / 18f;
+        Text = "Обновление Spotify Skip";
+        Icon = appIcon;
+        FormBorderStyle = FormBorderStyle.None;
+        StartPosition = FormStartPosition.CenterScreen;
+        AutoScaleMode = AutoScaleMode.None;
+        ClientSize = new Size(Px(400), Px(235));
+        BackColor = TrayRenderer.Surface;
+        ForeColor = Color.White;
+        DoubleBuffered = true;
+        using (var shape = TrayRenderer.Shape(ClientRectangle, Px(15))) Region = new Region(shape);
+        AddText("Spotify Skip", brand, Color.White, 56, 15, 24);
+        AddText("Доступно обновление", heading, Color.White, 22, 66, 33);
+        AddText("Версия " + current + "   →   " + latest.TrimStart('v'), body, Color.FromArgb(112,201,255), 23, 101, 24);
+        AddText("После установки Spotify Skip перезапустится.", body, Color.FromArgb(197,201,211), 23, 132, 28);
+        var later = ActionButton("Позже", 144, 96, false);
+        ActionButton("Обновить", 250, 128, true);
+        CancelButton = later;
+        ActiveControl = later;
+    }
+
+    private void AddText(string text, Font font, Color color, int x, int y, int h)
+    {
+        Controls.Add(new Label { Text = text, Font = font, ForeColor = color, UseMnemonic = false,
+            TextAlign = ContentAlignment.MiddleLeft, Bounds = new Rectangle(Px(x), Px(y), Px(384-x), Px(h)) });
+    }
+
+    private Button ActionButton(string text, int x, int w, bool primary)
+    {
+        var button = new Button {
+            Text = text, Font = primary ? brand : body, FlatStyle = FlatStyle.Flat,
+            BackColor = primary ? Color.FromArgb(112,201,255) : Color.FromArgb(55,57,63),
+            ForeColor = primary ? Color.FromArgb(16,30,44) : Color.White,
+            DialogResult = primary ? DialogResult.Yes : DialogResult.Cancel,
+            Bounds = new Rectangle(Px(x), Px(177), Px(w), Px(36))
+        };
+        button.FlatAppearance.BorderSize = 0;
+        button.FlatAppearance.MouseOverBackColor = primary ? Color.FromArgb(148,216,255) : Color.FromArgb(72,74,82);
+        using (var shape = TrayRenderer.Shape(button.ClientRectangle, Px(8))) button.Region = new Region(shape);
+        Controls.Add(button);
+        return button;
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        if (Icon != null) e.Graphics.DrawIcon(Icon, new Rectangle(Px(23), Px(15), Px(24), Px(24)));
+        using (var line = new Pen(Color.FromArgb(63,64,69)))
+            e.Graphics.DrawLine(line, Px(20), Px(54), Width-Px(20), Px(54));
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        base.Dispose(disposing);
+        if (disposing) { heading.Dispose(); brand.Dispose(); body.Dispose(); }
     }
 }
 
@@ -442,9 +584,15 @@ internal sealed class SpotifySkipContext : ApplicationContext
                     return;
                 }
 #if RELEASE_BUILD
-                if (MessageBox.Show(summary + "\n\nСкачать обновление и перезапустить Spotify Skip?",
-                    "Обновление Spotify Skip", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
-                    MessageBoxDefaultButton.Button2) != DialogResult.Yes) { FinishUpdate(null); return; }
+                DialogResult choice;
+                if (SystemInformation.HighContrast)
+                    choice = MessageBox.Show(summary + "\n\nСкачать обновление и перезапустить Spotify Skip?",
+                        "Обновление Spotify Skip", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+                        MessageBoxDefaultButton.Button2);
+                else
+                    using (var prompt = new UpdatePrompt(tray.Icon, Application.ProductVersion, release.tag_name))
+                        choice = prompt.ShowDialog();
+                if (choice != DialogResult.Yes) { FinishUpdate(null); return; }
                 updateItem.Text = "Загрузка обновления…";
                 ThreadPool.QueueUserWorkItem(delegate {
                     byte[] bytes = null;
@@ -521,10 +669,24 @@ internal sealed class SpotifySkipContext : ApplicationContext
     private readonly ToolStripMenuItem statusItem;
     private string playerStatus = "Ищу Spotify";
 
+    private static string MenuCount(long count)
+    {
+        if (count < 1000000) return count.ToString();
+        string[] units = { "млн", "млрд", "трлн", "квадрлн", "квинтлн" };
+        decimal value = count / 1000000m;
+        int index = 0;
+        while (value >= 1000m && index < units.Length - 1) { value /= 1000m; index++; }
+        return (Math.Truncate(value * 100m) / 100m).ToString("0.##",
+            System.Globalization.CultureInfo.GetCultureInfo("ru-RU")) + " " + units[index];
+    }
+
     private void ShowStatus(string state)
     {
         playerStatus = state;
-        statusItem.Text = "Скипов: " + Interlocked.Read(ref skippedCount) + "  ·  " + state;
+        var menu = (TrayMenu)statusItem.Owner;
+        menu.ExactCount = Interlocked.Read(ref skippedCount);
+        menu.ShortCount = MenuCount(menu.ExactCount);
+        statusItem.Text = "Скипов: " + menu.ShortCount + "  ·  " + state;
     }
     private readonly System.Windows.Forms.Timer timer;
     private readonly System.Windows.Forms.Timer maintenance = new System.Windows.Forms.Timer();
@@ -848,7 +1010,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
         LoadCounters();
         LoadMixerState();
         statusItem = new ToolStripMenuItem() { Enabled = false };
-        ContextMenuStrip menu = new ContextMenuStrip();
+        TrayMenu menu = new TrayMenu();
         menu.Items.Add(new ToolStripMenuItem("Spotify Skip v" + Application.ProductVersion + " by Litom") { Enabled = false });
         menu.Items.Add(statusItem);
         menu.Items.Add(new ToolStripSeparator());
@@ -1892,7 +2054,7 @@ internal sealed class SpotifySkipContext : ApplicationContext
                 pendingVolume = volume;
                 LogState("prelaunch Spotify mixer verified=" + LimitSpotify(volume.Value));
             }
-            skippedCount++;
+            if (skippedCount < Int64.MaxValue) skippedCount++;
             SaveCounters();
             RefreshTooltip();
             LogState("restart requested " + hit.Reason);
@@ -2256,7 +2418,7 @@ internal sealed class AdTest
             lastSample = null;
             samples = restarts = confirmed = marks = 0;
             Failed = false;
-            File.WriteAllText(path, "Spotify Skip 1.2.1 Test | " + now.ToLocalTime().ToString("s") +
+            File.WriteAllText(path, "Spotify Skip 1.2.2 Test | " + now.ToLocalTime().ToString("s") +
                 " -> " + EndUtc.ToLocalTime().ToString("s") + Environment.NewLine +
                 "candidate = возможная реклама, detected = метка детектора. Повторные строки не означают отдельные ролики." + Environment.NewLine,
                 Encoding.UTF8);
